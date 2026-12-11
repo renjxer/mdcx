@@ -1,7 +1,9 @@
 import base64
+from io import BytesIO
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from PIL import Image
 
 from mdcx.config.manager import manager
 from mdcx.tools import emby_actor_image
@@ -11,8 +13,7 @@ from mdcx.tools import emby_actor_image
 async def test_upload_actor_photo_uses_base64_body_for_emby(monkeypatch: pytest.MonkeyPatch, tmp_path):
     captured: dict = {}
     pic_path = tmp_path / "actor.jpg"
-    pic_bytes = b"\xff\xd8\xfftest-bytes"
-    pic_path.write_bytes(pic_bytes)
+    Image.new("RGB", (200, 300), (10, 20, 30)).save(pic_path, format="JPEG")
 
     async def fake_post_content(url: str, *, data=None, headers=None, use_proxy=True, **kwargs):
         captured["url"] = url
@@ -26,12 +27,15 @@ async def test_upload_actor_photo_uses_base64_body_for_emby(monkeypatch: pytest.
     monkeypatch.setattr(emby_actor_image.signal, "show_log_text", lambda text: None)
 
     result, error = await emby_actor_image._upload_actor_photo(
-        "http://127.0.0.1:8096/emby/Items/1/Images/Primary?api_key=test-token", pic_path
+        "http://127.0.0.1:8096/emby/Items/1/Images/Primary?api_key=test-token", pic_path, 600
     )
 
     assert result is True
     assert error == ""
-    assert captured["data"] == base64.b64encode(pic_bytes)
+    # 上传内容统一是重新编码后的 JPEG 的 base64, 尺寸在上限内保持不变
+    with Image.open(BytesIO(base64.b64decode(captured["data"]))) as image:
+        assert image.format == "JPEG"
+        assert image.size == (200, 300)
     assert captured["headers"] == {"Content-Type": "image/jpeg"}
     assert captured["use_proxy"] is False
 
@@ -76,8 +80,7 @@ async def test_get_emby_actor_list_uses_jellyfin_actor_endpoint(monkeypatch: pyt
 async def test_upload_actor_photo_uses_base64_body_for_jellyfin(monkeypatch: pytest.MonkeyPatch, tmp_path):
     captured: dict = {}
     pic_path = tmp_path / "actor.jpg"
-    pic_bytes = b"\xff\xd8\xfftest-bytes"
-    pic_path.write_bytes(pic_bytes)
+    Image.new("RGB", (200, 300), (10, 20, 30)).save(pic_path, format="JPEG")
 
     async def fake_post_content(url: str, *, data=None, headers=None, use_proxy=True, **kwargs):
         captured["url"] = url
@@ -91,11 +94,15 @@ async def test_upload_actor_photo_uses_base64_body_for_jellyfin(monkeypatch: pyt
     monkeypatch.setattr(manager.computed.async_client, "post_content", fake_post_content)
     monkeypatch.setattr(emby_actor_image.signal, "show_log_text", lambda text: None)
 
-    result, error = await emby_actor_image._upload_actor_photo("http://127.0.0.1:8096/Items/1/Images/Primary", pic_path)
+    result, error = await emby_actor_image._upload_actor_photo(
+        "http://127.0.0.1:8096/Items/1/Images/Primary", pic_path, 600
+    )
 
     assert result is True
     assert error == ""
-    assert captured["data"] == base64.b64encode(pic_bytes)
+    with Image.open(BytesIO(base64.b64decode(captured["data"]))) as image:
+        assert image.format == "JPEG"
+        assert image.size == (200, 300)
     assert captured["headers"] == {
         "Content-Type": "image/jpeg",
         "Authorization": 'MediaBrowser Token="secret-token"',
@@ -152,3 +159,53 @@ def test_generate_server_url_uses_new_jellyfin_endpoints(monkeypatch: pytest.Mon
     assert "api_key" not in backdrop_url
     assert "api_key" not in backdrop_url_0
     assert "api_key" not in update_url
+
+
+@pytest.mark.asyncio
+async def test_get_emby_actor_list_pages_and_requests_detail_fields(monkeypatch: pytest.MonkeyPatch):
+    """Emby 列表必须分页并带 Fields, 否则要么一次 90MB, 要么每个演员再请求一次详情。"""
+    urls: list[str] = []
+
+    async def fake_get_json(url: str, *, headers=None, use_proxy=True, **kwargs):
+        urls.append(url)
+        start = int(parse_qs(urlparse(url).query)["StartIndex"][0])
+        page = [{"Name": f"演员{start + 1}", "Id": str(start + 1)}, {"Name": f"演员{start + 2}", "Id": str(start + 2)}]
+        if start >= 2:
+            page = [{"Name": "演员3", "Id": "3"}]
+        return {"Items": page, "TotalRecordCount": 3}, ""
+
+    monkeypatch.setattr(manager.config, "server_type", "emby")
+    monkeypatch.setattr(manager.config, "emby_url", "http://127.0.0.1:8922")
+    monkeypatch.setattr(manager.config, "api_key", "secret-token")
+    monkeypatch.setattr(manager.config, "user_id", "")
+    monkeypatch.setattr(emby_actor_image, "ACTOR_LIST_PAGE_SIZE", 2)
+    monkeypatch.setattr(manager.computed.async_client, "get_json", fake_get_json)
+    monkeypatch.setattr(emby_actor_image.signal, "show_log_text", lambda text: None)
+
+    actor_list = await emby_actor_image._get_emby_actor_list()
+
+    assert [item["Name"] for item in actor_list] == ["演员1", "演员2", "演员3"]
+    assert len(urls) == 2
+    query = parse_qs(urlparse(urls[0]).query)
+    assert query["Fields"][0] == ",".join(
+        emby_actor_image.PERSON_DETAIL_FIELDS + emby_actor_image.EMBY_EXTRA_PERSON_FIELDS
+    )
+    assert query["Limit"] == ["2"]
+    assert query["StartIndex"] == ["0"]
+    assert query["api_key"] == ["secret-token"]
+
+
+@pytest.mark.asyncio
+async def test_get_actor_detail_reuses_emby_list_payload(monkeypatch: pytest.MonkeyPatch):
+    actor = {"Name": "演员A", "Id": "1", "Overview": "", "ProviderIds": {}, "Taglines": []}
+
+    async def fake_get_json(*args, **kwargs):
+        raise AssertionError("列表已带字段时不应再请求演员详情")
+
+    monkeypatch.setattr(manager.config, "server_type", "emby")
+    monkeypatch.setattr(manager.computed.async_client, "get_json", fake_get_json)
+
+    result, error = await emby_actor_image._get_actor_detail(actor)
+
+    assert result is actor
+    assert error == ""

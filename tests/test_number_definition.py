@@ -58,6 +58,42 @@ def test_get_file_number_keeps_non_suren_prefixes(raw_number: str, expected_numb
     assert get_file_number(raw_number, []) == expected_number
 
 
+@pytest.mark.parametrize(
+    ("raw_number", "expected_number"),
+    [
+        (r"D:/test/H4610-ori696.mp4", "H4610-ORI696"),
+        (r"D:/test/H4610-ori641.mp4", "H4610-ORI641"),
+        (r"D:/test/C0930-ori696.mp4", "C0930-ORI696"),
+        (r"D:/test/H0930-gol065.mp4", "H0930-GOL065"),
+        (r"D:/test/H0930-ori1665.mp4", "H0930-ORI1665"),
+    ],
+)
+def test_get_file_number_keeps_h4610_c0930_h0930_prefix(raw_number: str, expected_number: str):
+    assert get_file_number(raw_number, []) == expected_number
+    assert is_uncensored(expected_number) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("file_path", "expected_number"),
+    [
+        (Path("D:/test/H4610-ori696.mp4"), "H4610-ORI696"),
+        (Path("D:/test/C0930-ori696.mp4"), "C0930-ORI696"),
+        (Path("D:/test/H0930-gol065.mp4"), "H0930-GOL065"),
+    ],
+)
+async def test_get_file_info_marks_h4610_c0930_h0930_as_uncensored(file_path: Path, expected_number: str):
+    old_file_mode = Flags.file_mode
+    Flags.file_mode = FileMode.Default
+    try:
+        file_info = await get_file_info_v2(file_path, copy_sub=False)
+    finally:
+        Flags.file_mode = old_file_mode
+
+    assert file_info.number == expected_number
+    assert file_info.mosaic == "无码"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("file_path", "file_number", "custom_strings", "expected_definition"),
@@ -80,6 +116,9 @@ def test_get_file_number_keeps_non_suren_prefixes(raw_number: str, expected_numb
         (Path("D:/test/JUR-615-U4K.mp4"), "JUR-615", [], "4K"),
         (Path("D:/test/JUR-615-UC4K.mp4"), "JUR-615", [], "4K"),
         (Path("D:/test/JUR-615-UC-4K.mp4"), "JUR-615", [], "4K"),
+        (Path("D:/test/JUR-615-LTX4K.mp4"), "JUR-615", [], "4K"),
+        (Path("D:/test/JUR-615-LTX-4K.mp4"), "JUR-615", [], "4K"),
+        (Path("D:/test/JUR-615-LTX4K60FPS.mp4"), "JUR-615", [], "4K"),
         (Path("D:/test/IPZZ-841_4K60FPS.mp4"), "IPZZ-841", [], "4K"),
         (Path("D:/test/IPZZ-841_4KS.mp4"), "IPZZ-841", [], "4K"),
         (Path("D:/test/IPZZ-841_4k60fps.mp4"), "IPZZ-841", [], "4K"),
@@ -191,6 +230,57 @@ async def test_get_file_info_does_not_treat_uhd_definition_as_umr_marker():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "file_path",
+    [
+        Path("D:/test/MIDV-999-LTX.mp4"),
+        Path("D:/test/MIDV-999-LTX-4K.mp4"),
+        Path("D:/test/MIDV-999_LTX.mp4"),
+        Path("D:/test/072422_001-LTX.mp4"),
+    ],
+)
+async def test_get_file_info_marks_ltx_suffix_as_umr_with_ltx_style(file_path: Path):
+    old_file_mode = Flags.file_mode
+    Flags.file_mode = FileMode.Default
+    try:
+        file_info = await get_file_info_v2(file_path, copy_sub=False)
+    finally:
+        Flags.file_mode = old_file_mode
+
+    assert file_info.number in {"MIDV-999", "072422_001"}
+    assert file_info.destroyed == "-LTX"
+    assert file_info.mosaic == "无码破解"
+
+
+@pytest.mark.asyncio
+async def test_get_file_info_does_not_treat_ltx_number_prefix_as_umr_marker():
+    old_file_mode = Flags.file_mode
+    Flags.file_mode = FileMode.Default
+    try:
+        file_info = await get_file_info_v2(Path("D:/test/LTX-123.mp4"), copy_sub=False)
+    finally:
+        Flags.file_mode = old_file_mode
+
+    assert file_info.number == "LTX-123"
+    assert file_info.destroyed == ""
+    assert file_info.mosaic == ""
+
+
+@pytest.mark.asyncio
+async def test_get_file_info_keeps_umr_style_for_plain_u_suffix():
+    old_file_mode = Flags.file_mode
+    Flags.file_mode = FileMode.Default
+    try:
+        file_info = await get_file_info_v2(Path("D:/test/MIDV-999-U.mp4"), copy_sub=False)
+    finally:
+        Flags.file_mode = old_file_mode
+
+    assert file_info.number == "MIDV-999"
+    assert file_info.destroyed == manager.config.umr_style
+    assert file_info.mosaic == "无码破解"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("file_path", "expected_number", "expected_short_number"),
     [
         (Path("D:/test/LUXU-1488.mp4"), "259LUXU-1488", "LUXU-1488"),
@@ -232,3 +322,58 @@ async def test_get_file_info_does_not_extract_short_number_for_non_suren_prefixe
 
     assert file_info.number == expected_number
     assert file_info.short_number == ""
+
+
+@pytest.mark.asyncio
+async def test_get_file_info_restores_ltx_from_nfo(tmp_path: Path):
+    """#136: 已有 NFO 的 LTX 片重新整理时, 应恢复 -LTX 而不是退化为普通破解。"""
+    video = tmp_path / "MIDV-999.mp4"
+    video.write_bytes(b"")
+    (tmp_path / "MIDV-999.nfo").write_text(
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<movie>
+  <num>MIDV-999</num>
+  <title>[MIDV-999]标题</title>
+  <tag>无码破解</tag>
+  <tag>LTX破解</tag>
+</movie>
+""",
+        encoding="utf-8",
+    )
+
+    old_file_mode = Flags.file_mode
+    Flags.file_mode = FileMode.Default
+    try:
+        file_info = await get_file_info_v2(video, copy_sub=False)
+    finally:
+        Flags.file_mode = old_file_mode
+
+    assert file_info.mosaic == "无码破解"
+    assert file_info.destroyed == "-LTX"
+
+
+@pytest.mark.asyncio
+async def test_get_file_info_keeps_umr_style_for_plain_umr_nfo(tmp_path: Path):
+    """#136: 只有「无码破解」标签的 NFO 不能被误判成 LTX。"""
+    video = tmp_path / "MIDV-998.mp4"
+    video.write_bytes(b"")
+    (tmp_path / "MIDV-998.nfo").write_text(
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<movie>
+  <num>MIDV-998</num>
+  <title>[MIDV-998]标题</title>
+  <tag>无码破解</tag>
+</movie>
+""",
+        encoding="utf-8",
+    )
+
+    old_file_mode = Flags.file_mode
+    Flags.file_mode = FileMode.Default
+    try:
+        file_info = await get_file_info_v2(video, copy_sub=False)
+    finally:
+        Flags.file_mode = old_file_mode
+
+    assert file_info.mosaic == "无码破解"
+    assert file_info.destroyed == manager.config.umr_style

@@ -6,7 +6,6 @@ import threading
 import time
 import traceback
 import webbrowser
-from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -57,6 +56,16 @@ from mdcx.image import PreviewImageLoader
 from mdcx.models.enums import FileMode
 from mdcx.models.flags import Flags
 from mdcx.models.log_buffer import LogBuffer
+from mdcx.models.log_hub import LogFileSink, log_hub
+from mdcx.models.log_style import (
+    ICON_ERROR,
+    ICON_NOTE,
+    ICON_SKIP,
+    ICON_TIME,
+    brief,
+    format_duration,
+    render_summary,
+)
 from mdcx.models.types import CrawlersResult, FileInfo, OtherInfo, ShowData
 from mdcx.signals import signal_qt
 from mdcx.tools.actress_db import ActressDB
@@ -65,8 +74,6 @@ from mdcx.tools.emby_actor_info import creat_kodi_actors, show_emby_actor_list, 
 from mdcx.tools.missing import check_missing_number
 from mdcx.tools.subtitle import add_sub_for_all_video
 from mdcx.utils import (
-    add_html,
-    add_html_plain_text,
     executor,
     get_current_time,
     get_used_time,
@@ -82,10 +89,11 @@ from mdcx.utils.file import (
     resolve_success_record_source_sync,
 )
 from mdcx.views.MDCx import Ui_MDCx
+from mdcx.web_async import AsyncWebClient
 
 from ..cut_window import CutWindow
 from .handlers import show_netstatus
-from .init import Init_QSystemTrayIcon, Init_Singal, Init_Ui, init_QTreeWidget
+from .init import Init_QSystemTrayIcon, Init_Singal, Init_Ui, init_QTreeWidget, refresh_log_views_config
 from .load_config import load_config
 from .save_config import save_config
 from .site_priority_dialog import apply_site_priority_theme
@@ -106,19 +114,26 @@ WINDOWS_RESERVED_DIR_NAMES = {
 }
 DEFAULT_LINK_DIR_NAME = "unnamed"
 
+# 日志落盘线程, 进程内只启动一次
+_LOG_SINK: LogFileSink | None = None
+
+
+def _stop_log_sink() -> None:
+    global _LOG_SINK
+    if _LOG_SINK is not None:
+        _LOG_SINK.stop()
+        _LOG_SINK = None
+
 
 class MyMAinWindow(QMainWindow):
     # region 信号量
-    main_logs_show = pyqtSignal(str)  # 显示刮削日志信号
-    main_logs_clear = pyqtSignal(str)  # 清空刮削日志信号
-    req_logs_clear = pyqtSignal(str)  # 清空请求日志信号
-    main_req_logs_show = pyqtSignal(str)  # 显示刮削后台日志信号
-    net_logs_show = pyqtSignal(str)  # 显示网络检测日志信号
     set_javdb_cookie = pyqtSignal(str)  # 加载javdb cookie文本内容到设置页面
     set_javdb_status = pyqtSignal(str)  # javdb 检查状态更新
     set_fc2ppvdb_status = pyqtSignal(str)  # fc2ppvdb 检查状态更新
     set_javbus_cookie = pyqtSignal(str)  # 加载javbus cookie文本内容到设置页面
     set_javbus_status = pyqtSignal(str)  # javbus 检查状态更新
+    set_avfan_cookie = pyqtSignal(str)  # 加载avfan cookie文本内容到设置页面
+    set_avfan_status = pyqtSignal(str)  # avfan 检查状态更新
     exec_save_config = pyqtSignal()  # 主线程执行保存配置
     set_label_file_path = pyqtSignal(str)  # 主界面更新路径信息显示
     set_pic_pixmap = pyqtSignal(list, list)  # 主界面显示封面、缩略图
@@ -151,11 +166,6 @@ class MyMAinWindow(QMainWindow):
         self.img_path = None  # 当前树状图选中文件的图片地址
         self.m_drag = False  # 允许鼠标拖动的标识
         self.m_DragPosition: QPoint | None = None  # 鼠标拖动位置
-        self.logs_counts = 0  # 日志次数（每1w次清屏）
-        self.req_logs_counts = 0  # 日志次数（每1w次清屏）
-        self.main_log_queue: deque[str] = deque()
-        self.main_log_batch_size = 80
-        self.main_log_max_count = 10000
         self.network_check_cancel_event: threading.Event | None = None
         self.network_check_future = None
         self.file_main_open_path = Path()  # 主界面打开的文件路径
@@ -169,10 +179,6 @@ class MyMAinWindow(QMainWindow):
         # self.window_marjin = 0 窗口外边距，为0时不往里缩
         self.show_flag = True  # 是否加载刷新样式
 
-        self.timer = QTimer()  # 初始化一个定时器，用于显示日志
-        self.timer.timeout.connect(self.show_detail_log)
-        self.timer.timeout.connect(self._flush_main_log_queue)
-        self.timer.start(100)  # 设置间隔100毫秒
         self.timer_scrape = QTimer()  # 初始化一个定时器，用于间隔刮削
         self.timer_scrape.timeout.connect(self.auto_scrape)
         self.timer_update = QTimer()  # 初始化一个定时器，用于检查更新
@@ -204,6 +210,7 @@ class MyMAinWindow(QMainWindow):
         self.Ui.setupUi(self)  # 初始化 Ui
         self._bind_system_theme_refresh()
         self._setup_fc2ppvdb_cookie_ui()
+        self._setup_avfan_cookie_ui()
         self._setup_baidu_translate_ui()
         self.cutwindow = CutWindow(self)
         self.preview_image_loader = PreviewImageLoader(self)
@@ -211,6 +218,7 @@ class MyMAinWindow(QMainWindow):
         self.Init_Singal()  # 信号连接
         self.Init_Ui()  # 设置Ui初始状态
         self.load_config()  # 加载配置
+        self._start_log_sink()  # 启动日志落盘线程, 保证内存日志有界但磁盘不丢
         self._setup_name_template_preview()
         get_success_list()  # 获取历史成功刮削列表
         # endregion
@@ -224,7 +232,7 @@ class MyMAinWindow(QMainWindow):
             "例如 http://127.0.0.1:8000。\n"
             "▶️ 点击右上角 【开始检测】按钮以测试网络连通性。"
         )
-        signal_qt.add_log("🍯 你可以点击左下角的图标来 显示 / 隐藏 请求信息面板！")
+        signal_qt.add_log("ℹ️ 你可以点击左下角的图标来 显示 / 隐藏 请求信息面板")
         self.show_version()  # 日志页面显示版本信息
         self.creat_right_menu()  # 加载右键菜单
         self.pushButton_main_clicked()  # 切换到主界面
@@ -389,6 +397,100 @@ class MyMAinWindow(QMainWindow):
         self.Ui.label_fc2ppvdb_cookie_result.setObjectName("label_fc2ppvdb_cookie_result")
         self.Ui.horizontalLayout_fc2ppvdb_cookie.addWidget(self.Ui.label_fc2ppvdb_cookie_result)
         self.Ui.gridLayout_10.addLayout(self.Ui.horizontalLayout_fc2ppvdb_cookie, 5, 1, 1, 1)
+
+    def _setup_avfan_cookie_ui(self):
+        """在 cookie 分组末尾追加 avfan cookie 输入框.
+
+        avfan 的搜索接口已要求登录, 未配置 cookie 时搜索会被 302 到登录页, 只能拿到空结果.
+        """
+        delta_y = 140
+        group_geo = self.Ui.groupBox_10.geometry()
+        old_group_bottom = group_geo.y() + group_geo.height()
+        self.Ui.groupBox_10.setGeometry(group_geo.x(), group_geo.y(), group_geo.width(), group_geo.height() + delta_y)
+        content_geo = self.Ui.scrollAreaWidgetContents_wangluo.geometry()
+        self.Ui.scrollAreaWidgetContents_wangluo.setGeometry(
+            content_geo.x(),
+            content_geo.y(),
+            content_geo.width(),
+            content_geo.height() + delta_y,
+        )
+        # 与 fc2ppvdb 同样的处理: 把 cookie 分组下方的控件整体下移, 避免遮挡
+        for child in self.Ui.scrollAreaWidgetContents_wangluo.children():
+            if not isinstance(child, QWidget) or child is self.Ui.groupBox_10:
+                continue
+            child_geo = child.geometry()
+            if child_geo.y() >= old_group_bottom:
+                child.setGeometry(
+                    child_geo.x(),
+                    child_geo.y() + delta_y,
+                    child_geo.width(),
+                    child_geo.height(),
+                )
+        grid_geo = self.Ui.gridLayoutWidget_10.geometry()
+        self.Ui.gridLayoutWidget_10.setGeometry(grid_geo.x(), grid_geo.y(), grid_geo.width(), 540)
+        self.Ui.label_75.setGeometry(60, 590, 611, 141)
+        self.Ui.label_get_cookie_url.setGeometry(130, 740, 430, 21)
+        self.Ui.label_7.setGeometry(60, 740, 71, 21)
+
+        self.Ui.label_avfan_cookie = QLabel(self.Ui.gridLayoutWidget_10)
+        sizePolicy = QSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        sizePolicy.setHorizontalStretch(0)
+        sizePolicy.setVerticalStretch(0)
+        sizePolicy.setHeightForWidth(self.Ui.label_avfan_cookie.sizePolicy().hasHeightForWidth())
+        self.Ui.label_avfan_cookie.setSizePolicy(sizePolicy)
+        self.Ui.label_avfan_cookie.setMinimumSize(130, 30)
+        self.Ui.label_avfan_cookie.setMaximumSize(130, 16777215)
+        self.Ui.label_avfan_cookie.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        self.Ui.label_avfan_cookie.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTrailing | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.Ui.label_avfan_cookie.setText("avfan：\n（登录状态）")
+        self.Ui.label_avfan_cookie.setObjectName("label_avfan_cookie")
+        self.Ui.gridLayout_10.addWidget(self.Ui.label_avfan_cookie, 6, 0, 1, 1)
+
+        self.Ui.plainTextEdit_cookie_avfan = QPlainTextEdit(self.Ui.gridLayoutWidget_10)
+        sizePolicy = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        sizePolicy.setHorizontalStretch(0)
+        sizePolicy.setVerticalStretch(0)
+        sizePolicy.setHeightForWidth(self.Ui.plainTextEdit_cookie_avfan.sizePolicy().hasHeightForWidth())
+        self.Ui.plainTextEdit_cookie_avfan.setSizePolicy(sizePolicy)
+        self.Ui.plainTextEdit_cookie_avfan.setMinimumSize(400, 80)
+        self.Ui.plainTextEdit_cookie_avfan.setStyleSheet(
+            " border: 1px solid rgba(0,0,0, 50);\n"
+            "                                border-radius: 1px;\n"
+            '                                font: "Courier";'
+        )
+        self.Ui.plainTextEdit_cookie_avfan.setPlaceholderText("avfan 搜索需要登录，请填写登录后的 cookie")
+        self.Ui.plainTextEdit_cookie_avfan.setObjectName("plainTextEdit_cookie_avfan")
+        self.Ui.gridLayout_10.addWidget(self.Ui.plainTextEdit_cookie_avfan, 6, 1, 1, 1)
+
+        self.Ui.horizontalLayout_avfan_cookie = QHBoxLayout()
+        self.Ui.horizontalLayout_avfan_cookie.setObjectName("horizontalLayout_avfan_cookie")
+        self.Ui.pushButton_check_avfan_cookie = QPushButton(self.Ui.gridLayoutWidget_10)
+        sizePolicy = QSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        sizePolicy.setHorizontalStretch(0)
+        sizePolicy.setVerticalStretch(0)
+        sizePolicy.setHeightForWidth(self.Ui.pushButton_check_avfan_cookie.sizePolicy().hasHeightForWidth())
+        self.Ui.pushButton_check_avfan_cookie.setSizePolicy(sizePolicy)
+        self.Ui.pushButton_check_avfan_cookie.setText("检查cookie")
+        self.Ui.pushButton_check_avfan_cookie.setObjectName("pushButton_check_avfan_cookie")
+        self.Ui.horizontalLayout_avfan_cookie.addWidget(self.Ui.pushButton_check_avfan_cookie)
+
+        self.Ui.label_avfan_cookie_result = QLabel(self.Ui.gridLayoutWidget_10)
+        sizePolicy = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        sizePolicy.setHorizontalStretch(0)
+        sizePolicy.setVerticalStretch(0)
+        sizePolicy.setHeightForWidth(self.Ui.label_avfan_cookie_result.sizePolicy().hasHeightForWidth())
+        self.Ui.label_avfan_cookie_result.setSizePolicy(sizePolicy)
+        self.Ui.label_avfan_cookie_result.setMinimumSize(0, 0)
+        self.Ui.label_avfan_cookie_result.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        self.Ui.label_avfan_cookie_result.setText("")
+        self.Ui.label_avfan_cookie_result.setAlignment(
+            Qt.AlignmentFlag.AlignLeading | Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.Ui.label_avfan_cookie_result.setObjectName("label_avfan_cookie_result")
+        self.Ui.horizontalLayout_avfan_cookie.addWidget(self.Ui.label_avfan_cookie_result)
+        self.Ui.gridLayout_10.addLayout(self.Ui.horizontalLayout_avfan_cookie, 7, 1, 1, 1)
 
     def _setup_baidu_translate_ui(self):
         delta_y = 70
@@ -624,7 +726,7 @@ class MyMAinWindow(QMainWindow):
                         time.time() - self.start_click_time < 0.05
                     ):
                         self._pic_main_clicked()
-        if a0 is self.Ui.textBrowser_log_main.viewport() or a0 is self.Ui.textBrowser_log_main_2.viewport():
+        if a0 is self.Ui.log_view_main.table.viewport() or a0 is self.Ui.log_view_request.table.viewport():
             if not self.Ui.textBrowser_log_main_3.isHidden() and a1.type() == QEvent.Type.MouseButtonPress:
                 self.Ui.textBrowser_log_main_3.hide()
                 self.Ui.pushButton_scraper_failed_list.hide()
@@ -778,6 +880,22 @@ class MyMAinWindow(QMainWindow):
                 return
         self.exit_app()
 
+    def _start_log_sink(self):
+        """启动日志落盘线程。关闭「保存日志」时不启动, 内存环形缓冲仍然可用。"""
+        global _LOG_SINK
+        if _LOG_SINK is not None:
+            return
+        if not manager.config.save_log:
+            for view in (self.Ui.log_view_main, self.Ui.log_view_request, self.Ui.log_view_net):
+                if view.load_button is not None:
+                    view.load_button.setToolTip("「保存日志」已关闭，无法从文件载入完整日志")
+            return
+        _LOG_SINK = LogFileSink(manager.data_folder / "Log", log_hub)
+        _LOG_SINK.start()
+        # 注入 sink 后, 日志视图可以从文件回读「本次启动到关闭」的完整日志
+        for view in (self.Ui.log_view_main, self.Ui.log_view_request, self.Ui.log_view_net):
+            view.set_log_sink(_LOG_SINK)
+
     # 关闭窗口
     def exit_app(self):
         show_poster = manager.config.show_poster
@@ -787,8 +905,8 @@ class MyMAinWindow(QMainWindow):
         if self.Ui.checkBox_cover.isChecked() != show_poster:
             manager.config.show_poster = self.Ui.checkBox_cover.isChecked()
             need_save_config = True
-        if self.Ui.textBrowser_log_main_2.isHidden() == (Switch.SHOW_LOGS in switch_on):
-            if self.Ui.textBrowser_log_main_2.isHidden():
+        if self.Ui.log_view_request.isHidden() == (Switch.SHOW_LOGS in switch_on):
+            if self.Ui.log_view_request.isHidden():
                 manager.config.switch_on.remove(Switch.SHOW_LOGS)
             else:
                 manager.config.switch_on.append(Switch.SHOW_LOGS)
@@ -802,7 +920,8 @@ class MyMAinWindow(QMainWindow):
             self.preview_image_loader.shutdown()
         if hasattr(self, "tray_icon"):
             self.tray_icon.hide()
-        signal_qt.show_traceback_log("\n\n\n\n************ 程序正常退出！************\n")
+        signal_qt.show_log_text("\n\n\n\n************ 程序正常退出！************\n")
+        _stop_log_sink()  # 退出前把缓冲区里的日志刷盘
         os._exit(0)
 
     # endregion
@@ -882,7 +1001,6 @@ class MyMAinWindow(QMainWindow):
             t.start()  # 启动线程,即让线程开始执行
         except Exception:
             signal_qt.show_traceback_log(traceback.format_exc())
-            signal_qt.show_log_text(traceback.format_exc())
 
     def _show_version_thread(self):
         version_info = f"基于 MDC-GUI 修改 当前版本: {self.localversion}"
@@ -890,20 +1008,22 @@ class MyMAinWindow(QMainWindow):
         latest_version = check_version()
         if latest_version:
             if int(self.localversion) < int(latest_version):
-                self.new_version = f"\n🍉 有新版本了！（{latest_version}）"
+                self.new_version = f"\nℹ️ 有新版本 {latest_version}"
                 signal_qt.show_scrape_info()
                 self.Ui.label_show_version.setCursor(Qt.CursorShape.OpenHandCursor)  # 设置鼠标形状为十字形
-                version_info = f'基于 MDC-GUI 修改 · 当前版本: {self.localversion} （ <font color="red" >最新版本是: {latest_version}，请及时更新！🚀 </font>）'
+                version_info = (
+                    f"基于 MDC-GUI 修改 · 当前版本: {self.localversion}（⚠️ 最新版本 {latest_version}，请及时更新）"
+                )
                 download_link = f' ⬇️ <a href="{GITHUB_RELEASES_URL}">下载新版本</a>'
             else:
-                version_info = f'基于 MDC-GUI 修改 · 当前版本: {self.localversion} （ <font color="green">你使用的是最新版本！🎉 </font>）'
+                version_info = f"基于 MDC-GUI 修改 · 当前版本: {self.localversion}（✅ 已是最新版本）"
 
         feedback = f' 💌 问题反馈: <a href="{GITHUB_ISSUES_URL}">GitHub Issues</a>'
 
         # 显示版本信息和反馈入口
         signal_qt.show_log_text(version_info)
         if feedback or download_link:
-            self.main_logs_show.emit(f"{feedback}{download_link}")
+            signal_qt.show_log_text(f"{feedback}{download_link}")
         signal_qt.show_log_text("================================================================================")
         self.pushButton_check_javdb_cookie_clicked()  # 检测javdb cookie
         self.pushButton_check_javbus_cookie_clicked()  # 检测javbus cookie
@@ -914,7 +1034,6 @@ class MyMAinWindow(QMainWindow):
             t.start()  # 启动线程,即让线程开始执行
         except Exception:
             signal_qt.show_traceback_log(traceback.format_exc())
-            signal_qt.show_log_text(traceback.format_exc())
 
     # endregion
 
@@ -944,9 +1063,7 @@ class MyMAinWindow(QMainWindow):
         )
         self.Ui.stackedWidget.setCurrentIndex(1)
         self.set_left_button_style()
-        self.Ui.pushButton_log.setStyleSheet(
-            "font-weight: bold; background-color: rgba(160,160,165,60);"
-        )  # self.Ui.textBrowser_log_main.verticalScrollBar().setValue(  #     self.Ui.textBrowser_log_main.verticalScrollBar().maximum())  # self.Ui.textBrowser_log_main_2.verticalScrollBar().setValue(  #     self.Ui.textBrowser_log_main_2.verticalScrollBar().maximum())
+        self.Ui.pushButton_log.setStyleSheet("font-weight: bold; background-color: rgba(160,160,165,60);")
 
     # 点左侧的工具按钮
     def pushButton_tool_clicked(self):
@@ -1037,39 +1154,34 @@ class MyMAinWindow(QMainWindow):
             Flags.rest_time_convert = Flags.rest_time_convert_
             if Flags.stop_other:
                 signal_qt.show_scrape_info("⛔️ 已手动停止！")
-                signal_qt.show_log_text(
-                    "⛔️ 已手动停止！\n================================================================================"
-                )
+                signal_qt.show_log_text(f"{ICON_ERROR} 已手动停止")
                 self.set_label_file_path.emit("⛔️ 已手动停止！")
                 return
             signal_qt.exec_set_processbar.emit(0)
             end_time = time.time()
-            used_time = str(round((end_time - Flags.start_time), 2))
-            if Flags.scrape_done:
-                average_time = str(round((end_time - Flags.start_time) / Flags.scrape_done, 2))
-            else:
-                average_time = used_time
+            used_seconds = max(0.0, end_time - Flags.start_time)
             signal_qt.show_scrape_info("⛔️ 刮削已手动停止！")
             self.set_label_file_path.emit(
-                f"⛔️ 刮削已手动停止！\n   已刮削 {Flags.scrape_done} 个视频, 还剩余 {Flags.total_count - Flags.scrape_done} 个! 刮削用时 {used_time} 秒"
+                f"⛔️ 刮削已手动停止！\n   已刮削 {Flags.scrape_done} 个视频, 还剩余 {Flags.total_count - Flags.scrape_done} 个! 刮削用时 {format_duration(used_seconds)}"
             )
+            # 与「全部完成」共用同一个汇总渲染: 字段、顺序、单位保持一致
             signal_qt.show_log_text(
-                f"\n ⛔️ 刮削已手动停止！\n 😊 已刮削 {Flags.scrape_done} 个视频, 还剩余 {Flags.total_count - Flags.scrape_done} 个! 刮削用时 {used_time} 秒, 停止用时 {self.stop_used_time} 秒"
+                render_summary(
+                    "刮削已手动停止",
+                    total=Flags.total_count,
+                    success=Flags.succ_count,
+                    failed=Flags.fail_count,
+                    start_ts=Flags.start_time,
+                    end_ts=end_time,
+                    failures=Flags.failed_list,
+                    pending=max(0, Flags.total_count - Flags.scrape_done),
+                    result_icon=ICON_SKIP,
+                )
             )
-            signal_qt.show_log_text("================================================================================")
-            signal_qt.show_log_text(
-                " ⏰ Start time".ljust(13) + ": " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(Flags.start_time))
-            )
-            signal_qt.show_log_text(
-                " 🏁 End time".ljust(13) + ": " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(end_time))
-            )
-            signal_qt.show_log_text(f"{' ⏱ Used time'.ljust(13)}: {used_time}S")
-            signal_qt.show_log_text(f"{' 🍕 Per time'.ljust(13)}: {average_time}S")
-            signal_qt.show_log_text("================================================================================")
+            signal_qt.show_log_text(f"{ICON_TIME} 停止用时 {format_duration(self.stop_used_time)}")
             Flags.again_dic.clear()
         except Exception:
             signal_qt.show_traceback_log(traceback.format_exc())
-            signal_qt.show_log_text(traceback.format_exc())
         finally:
             signal_qt.stop = False
         print(threading.enumerate())
@@ -1087,15 +1199,15 @@ class MyMAinWindow(QMainWindow):
         start_time = time.time()
         self.set_label_file_path.emit(f"⛔️ 正在停止刮削...\n   正在停止已在运行的任务线程（1/{Flags.total_kills}）...")
         signal_qt.show_log_text(
-            f"\n ⛔️ {get_current_time()} 已停止添加新的刮削任务，正在停止已在运行的任务线程（{Flags.total_kills}）..."
+            f" ℹ️ {get_current_time()} 已停止添加新的刮削任务，正在停止运行中的线程（{Flags.total_kills}）"
         )
-        signal_qt.show_traceback_log(f"⛔️ 正在停止正在运行的任务线程 ({Flags.total_kills}) ...")
+        signal_qt.show_log_text(f" {ICON_ERROR} 正在停止运行中的任务线程 ({Flags.total_kills})…")
         i = 0
         for each in self.threads_list:
             i += 1
-            signal_qt.show_traceback_log(f"正在停止线程: {i}/{Flags.total_kills} {each.name} ...")
-        signal_qt.show_traceback_log(
-            "线程正在停止中，请稍后...\n 🍯 停止时间与线程数量及线程正在执行的任务有关，比如正在执行网络请求、文件下载等IO操作时，需要等待其释放资源。。。\n"
+            signal_qt.show_log_text(f"    停止线程 {i}/{Flags.total_kills} {each.name}")
+        signal_qt.show_log_text(
+            "线程正在停止中，请稍后…\n ℹ️ 停止耗时取决于线程数量与正在执行的任务，遇到网络请求或文件下载等 IO 操作时需要等待其释放资源"
         )
         signal_qt.stop = True
         for each in self.threads_list:  # 线程池的线程
@@ -1105,8 +1217,7 @@ class MyMAinWindow(QMainWindow):
 
         self.stop_used_time = get_used_time(start_time)
         signal_qt.show_log_text(f" 🕷 {get_current_time()} 已停止线程：{Flags.total_kills}/{Flags.total_kills}")
-        signal_qt.show_traceback_log(f"所有线程已停止！！！({self.stop_used_time}s)\n ⛔️ 刮削已手动停止！\n")
-        signal_qt.show_log_text(f" ⛔️ {get_current_time()} 所有线程已停止！({self.stop_used_time}s)")
+        signal_qt.show_log_text(f" ℹ️ {get_current_time()} 所有线程已停止（{format_duration(self.stop_used_time)}）")
         thread_remain_list = []
         [thread_remain_list.append(t.name) for t in threading.enumerate()]  # 剩余线程名字列表
         thread_remain = ", ".join(thread_remain_list)
@@ -1589,7 +1700,7 @@ class MyMAinWindow(QMainWindow):
         try:
             if target_dir.exists() and target_dir.is_dir() and not any(target_dir.iterdir()):
                 target_dir.rmdir()
-                signal_qt.show_log_text(f" ↩ 创建失败，已回滚空目录: {target_dir}")
+                signal_qt.show_log_text(f" ⚠️ 创建失败，已回滚空目录: {target_dir}")
         except Exception as error:
             signal_qt.show_log_text(
                 f" ⚠ 回滚空目录失败: {target_dir}\n    原因: {self._normalize_delete_error_reason(str(error))}"
@@ -1619,9 +1730,9 @@ class MyMAinWindow(QMainWindow):
         if output_dir is None:
             return
 
-        signal_qt.show_log_text(f" 🔗 开始创建{link_name}")
+        signal_qt.show_log_text(f" ℹ️ 开始创建{link_name}")
         signal_qt.show_log_text(f" 📁 目标目录: {output_dir}")
-        signal_qt.show_log_text(f" 📝 成功列表写入: {'是' if should_record_success else '否'}")
+        signal_qt.show_log_text(f" ℹ️ 成功列表写入: {'是' if should_record_success else '否'}")
 
         success_count = 0
         skipped_count = 0
@@ -1640,7 +1751,7 @@ class MyMAinWindow(QMainWindow):
                 source_path, output_dir, file_path, group_in_named_dir
             )
             for note in target_notes:
-                signal_qt.show_log_text(f" ℹ {note}")
+                signal_qt.show_log_text(f" ℹ️ {note}")
             ok, dir_error, created_dir = self._prepare_link_target_dir(target_path, group_in_named_dir)
             if not ok:
                 failure_details.append((target_path, dir_error))
@@ -1667,14 +1778,14 @@ class MyMAinWindow(QMainWindow):
                     if should_record_success:
                         success_paths_to_record.add(success_record_path)
                     if record_info:
-                        signal_qt.show_log_text(f" ℹ 成功列表记录路径: {success_record_path}\n    说明: {record_info}")
+                        signal_qt.show_log_text(f" ℹ️ 成功列表记录路径: {success_record_path}\n    说明: {record_info}")
                     signal_qt.show_log_text(f" ⏭ 已跳过{link_name}: {target_path}\n    原因: {info}")
                 else:
                     success_count += 1
                     if should_record_success:
                         success_paths_to_record.add(success_record_path)
                     if record_info:
-                        signal_qt.show_log_text(f" ℹ 成功列表记录路径: {success_record_path}\n    说明: {record_info}")
+                        signal_qt.show_log_text(f" ℹ️ 成功列表记录路径: {success_record_path}\n    说明: {record_info}")
                     signal_qt.show_log_text(f" ✅ 已创建{link_name}: {target_path}\n    源文件: {source_path}")
             else:
                 self._cleanup_empty_link_target_dir(target_path, created_dir)
@@ -1686,7 +1797,7 @@ class MyMAinWindow(QMainWindow):
         if should_record_success and success_paths_to_record:
             Flags.success_list.update(success_paths_to_record)
             executor.run(save_success_list())
-            signal_qt.show_log_text(f" 💾 已写入成功列表 {len(success_paths_to_record)} 项")
+            signal_qt.show_log_text(f" ℹ️ 已写入成功列表 {len(success_paths_to_record)} 项")
 
         fail_count = len(failure_details)
         signal_qt.show_log_text(
@@ -1761,24 +1872,49 @@ class MyMAinWindow(QMainWindow):
             if not self.Ui.widget_nfo.isHidden():
                 self._show_nfo_info()
         except Exception:
-            signal_qt.show_traceback_log(item.text(0) + ": No info!")
+            signal_qt.show_log_text(" ⚠ " + item.text(0) + ": No info!")
 
     def _check_main_file_path(self):
+        """
+        校验当前操作是否有可用的目标文件.
+
+        每次调用都重新根据选中项计算路径, 不沿用上一次的结果, 避免对已失效的旧路径操作.
+        未选中、选中项缺少路径、文件已被移动/删除是三种不同状态, 分别提示, 便于用户判断.
+        """
         selected_entries = self._get_selected_entries()
         if len(selected_entries) > 1:
             QMessageBox.about(self, "选择过多", "请只选择一个项目后再使用！！")
             signal_qt.show_scrape_info(f"💡 请只选择一个项目后再使用！{get_current_time()}")
             return False
-        if len(selected_entries) == 1:
-            _, show_name, show_data, file_path = selected_entries[0]
-            self.show_name = show_name
-            self.set_main_info(show_data)
-            self.file_main_open_path = file_path
 
-        if self.file_main_open_path == Path() or not self.file_main_open_path.is_file():
-            QMessageBox.about(self, "没有目标文件", "请刮削后再使用！！")
-            signal_qt.show_scrape_info(f"💡 请刮削后使用！{get_current_time()}")
+        if not selected_entries:
+            self.file_main_open_path = Path()
+            QMessageBox.about(self, "没有选中文件", "请先在右侧列表中选择一个文件！！")
+            signal_qt.show_scrape_info(f"💡 请先选择一个文件！{get_current_time()}")
             return False
+
+        _, show_name, show_data, file_path = selected_entries[0]
+
+        if file_path == Path():
+            # Path() 代表没有有效路径, 与「文件已被移动」不是同一种状态
+            self.file_main_open_path = Path()
+            QMessageBox.about(self, "缺少文件路径", "选中项没有可用的文件路径，请重新扫描目录！！")
+            signal_qt.show_scrape_info(f"💡 选中项缺少文件路径，请重新扫描目录！{get_current_time()}")
+            return False
+
+        if not file_path.is_file():
+            self.file_main_open_path = file_path
+            QMessageBox.about(
+                self,
+                "文件已不存在",
+                f"文件已不存在，可能已被移动或删除：\n{file_path}\n\n请重新扫描目录后再操作。",
+            )
+            signal_qt.show_scrape_info(f"💡 文件已不存在，请重新扫描目录！{get_current_time()}")
+            return False
+
+        self.show_name = show_name
+        self.set_main_info(show_data)
+        self.file_main_open_path = file_path
         return True
 
     def main_play_click(self):
@@ -1865,7 +2001,8 @@ class MyMAinWindow(QMainWindow):
                 f"文件名: {main_file_name}\n支持网站:airav_cc、avsex、avsox、dmm、getchu、fc2"
                 f"、fc2club、fc2hub、iqqtv、jav321、javbus、javdb、freejavbt、javlibrary、mdtv"
                 f"、madouqu、mgstage、7mmtv、xcity、mywife、giga、faleno、dahlia、fantastica、avbase"
-                f"、prestige、hdouban、lulubar、love6、cnmdb、theporndb、kin8\n请输入番号对应的网址（不是网站首页地址！！！是番号页面地址！！！）:",
+                f"、prestige、hdouban、lulubar、love6、cnmdb、theporndb、kin8、javrate、avfan、javarchive、libredmm"
+                "\n请输入番号对应的网址（不是网站首页地址！！！是番号页面地址！！！）:",
             )
             if ok and text:
                 website, url = deal_url(text)
@@ -2073,6 +2210,16 @@ class MyMAinWindow(QMainWindow):
     def update_field_priority_try_all_images_state(self, *_args):
         self.Ui.checkBox_field_priority_try_all_images.setEnabled(self.Ui.radioButton_scrape_info.isChecked())
 
+    def update_upscale_state(self, *_args):
+        """超分开关关闭时禁用作用范围，避免用户勾完以为已经生效。"""
+        enabled = self.Ui.checkBox_upscale_enabled.isChecked()
+        for widget in (
+            self.Ui.label_upscale_targets,
+            self.Ui.checkBox_upscale_poster,
+            self.Ui.checkBox_upscale_thumb,
+        ):
+            widget.setEnabled(enabled)
+
     # region 主界面编辑nfo
     def _show_nfo_info(self):
         try:
@@ -2210,9 +2357,14 @@ class MyMAinWindow(QMainWindow):
     # endregion
 
     # region 日志页
+    # 日志页面显示内容
+    def show_log_text(self, text):
+        """窗口内的日志调用点统一转投 LogHub, 与 signal_qt.show_log_text 等价。"""
+        signal_qt.show_log_text(text)
+
     # 日志页点展开折叠日志
     def pushButton_show_hide_logs_clicked(self):
-        if self.Ui.textBrowser_log_main_2.isHidden():
+        if self.Ui.log_view_request.isHidden():
             self.show_hide_logs(True)
         else:
             self.show_hide_logs(False)
@@ -2221,24 +2373,13 @@ class MyMAinWindow(QMainWindow):
     def show_hide_logs(self, show):
         if show:
             self.Ui.pushButton_show_hide_logs.setIcon(QIcon(resources.hide_logs_icon))
-            self.Ui.textBrowser_log_main_2.show()
-            self.Ui.textBrowser_log_main.resize(790, 418)
-            self.Ui.textBrowser_log_main.verticalScrollBar().setValue(
-                self.Ui.textBrowser_log_main.verticalScrollBar().maximum()
-            )
-            self.Ui.textBrowser_log_main_2.verticalScrollBar().setValue(
-                self.Ui.textBrowser_log_main_2.verticalScrollBar().maximum()
-            )
-
-            # self.Ui.textBrowser_log_main_2.moveCursor(self.Ui.textBrowser_log_main_2.textCursor().End)
-
+            self.Ui.log_view_request.show()
+            # 主日志让出下方空间给请求日志, 高度与 log_view_request 的 y 起点对齐
+            self.Ui.log_view_main.setGeometry(28, 58, 790, 366)
         else:
             self.Ui.pushButton_show_hide_logs.setIcon(QIcon(resources.show_logs_icon))
-            self.Ui.textBrowser_log_main_2.hide()
-            self.Ui.textBrowser_log_main.resize(790, 689)
-            self.Ui.textBrowser_log_main.verticalScrollBar().setValue(
-                self.Ui.textBrowser_log_main.verticalScrollBar().maximum()
-            )
+            self.Ui.log_view_request.hide()
+            self.Ui.log_view_main.setGeometry(28, 58, 790, 626)
 
     # 日志页点展开折叠失败列表
     def pushButton_show_hide_failed_list_clicked(self):
@@ -2264,8 +2405,11 @@ class MyMAinWindow(QMainWindow):
 
     # 日志页点一键刮削失败列表
     def pushButton_scraper_failed_list_clicked(self):
-        if len(Flags.failed_list) and self.Ui.pushButton_start_cap.text() == "开始":
-            start_new_scrape(FileMode.Default, movie_list=[s[0] for s in Flags.failed_list])
+        # 失败文件已记入本次运行的跳过列表, 手动重刮前先移除, 否则会被跳过逻辑过滤掉
+        failed_paths = [Path(p) for p in Flags.failed_session if Path(p).is_file()]
+        if failed_paths and self.Ui.pushButton_start_cap.text() == "开始":
+            Flags.forget_failed_files(failed_paths)
+            start_new_scrape(FileMode.Default, movie_list=failed_paths)
             self.show_hide_failed_list(False)
 
     # 日志页点另存失败列表
@@ -2279,62 +2423,6 @@ class MyMAinWindow(QMainWindow):
             if filename:
                 with open(filename, "w", encoding="utf-8") as f:
                     f.write(self.Ui.textBrowser_log_main_3.toPlainText().strip())
-
-    def _write_main_logs_to_file(self, logs: list[str]):
-        if not logs:
-            return
-        text = "\n".join(logs) + "\n"
-        try:
-            Flags.log_txt.write(text.encode("utf-8"))
-        except Exception:
-            log_folder = manager.data_folder / "Log"
-            if not os.path.exists(log_folder):
-                os.makedirs(log_folder, exist_ok=True)
-            log_name = time.strftime("%Y-%m-%d-%H-%M-%S", time.localtime()) + ".txt"
-            log_name = log_folder / log_name
-            try:
-                Flags.log_txt = open(log_name, "wb", buffering=0)
-                Flags.log_txt.write(text.encode("utf-8"))
-                self.main_log_queue.appendleft(f"创建日志文件: {log_name}")
-            except Exception:
-                signal_qt.show_traceback_log(traceback.format_exc())
-
-    def _flush_main_log_queue(self):
-        if not self.main_log_queue:
-            return
-        logs: list[str] = []
-        while self.main_log_queue and len(logs) < self.main_log_batch_size:
-            logs.append(self.main_log_queue.popleft())
-        if manager.config.save_log:
-            self._write_main_logs_to_file(logs)
-        try:
-            self.logs_counts += len(logs)
-            if self.logs_counts >= self.main_log_max_count:
-                self.logs_counts = len(logs)
-                self.main_logs_clear.emit("")
-                self.main_logs_show.emit(add_html(" 🗑️ 日志过多，已清屏！"))
-            self.main_logs_show.emit(add_html("\n".join(logs)))
-        except Exception:
-            signal_qt.show_traceback_log(traceback.format_exc())
-            self.Ui.textBrowser_log_main.append(traceback.format_exc())
-
-    # 显示详细日志
-    def show_detail_log(self):
-        text = signal_qt.get_log()
-        if text and manager.config.show_web_log:
-            self.main_req_logs_show.emit(add_html_plain_text(text))
-            if self.req_logs_counts < 10000:
-                self.req_logs_counts += 1
-            else:
-                self.req_logs_counts = 0
-                self.req_logs_clear.emit("")
-                self.main_req_logs_show.emit(add_html_plain_text(" 🗑️ 日志过多，已清屏！"))
-
-    # 日志页面显示内容
-    def show_log_text(self, text):
-        if not text:
-            return
-        self.main_log_queue.append(str(text))
 
     # endregion
 
@@ -2389,7 +2477,6 @@ class MyMAinWindow(QMainWindow):
             executor.submit(newtdisk_creat_symlink(self.Ui.checkBox_copy_netdisk_nfo.isChecked()))
         except Exception:
             signal_qt.show_traceback_log(traceback.format_exc())
-            signal_qt.show_log_text(traceback.format_exc())
 
     # 工具-检查番号
     def pushButton_find_missing_number_clicked(self):
@@ -2490,14 +2577,13 @@ class MyMAinWindow(QMainWindow):
                 t.start()  # 启动线程,即让线程开始执行
             except Exception:
                 signal_qt.show_traceback_log(traceback.format_exc())
-                signal_qt.show_log_text(traceback.format_exc())
 
     def _move_file_thread(self):
         signal_qt.change_buttons_status.emit()
         movie_items = []
         for movie_path in get_movie_path_setting().movie_paths:
             if not Path(movie_path).exists():
-                signal_qt.show_log_text(f" 🔴 Movie folder does not exist: {movie_path}")
+                signal_qt.show_log_text(f" ❌ 影片目录不存在: {movie_path}")
                 continue
             c = get_movie_path_setting(movie_path_override=movie_path)
             ignore_dirs = c.ignore_dirs
@@ -2507,35 +2593,33 @@ class MyMAinWindow(QMainWindow):
             )
             movie_items.extend((movie_path, file_path) for file_path in movie_list)
         if not movie_items:
-            signal_qt.show_log_text("No movie found!")
-            signal_qt.show_log_text("================================================================================")
+            signal_qt.show_log_text(f" {ICON_NOTE} 未发现视频")
             signal_qt.reset_buttons_status.emit()
             return
-        signal_qt.show_log_text("Start move movies...")
+        signal_qt.show_log_text(f" {ICON_NOTE} 开始移动影片，共 {len(movie_items)} 个文件")
         skip_list = []
         for movie_path, file_path in movie_items:
             des_path = movie_path / "Movie_moved"
             if not des_path.exists():
-                signal_qt.show_log_text(f"Created folder: {des_path}")
+                signal_qt.show_log_text(f" 📁 已创建目录: {des_path}")
                 os.makedirs(des_path)
             file_name = file_path.name
             file_ext = file_path.suffix.lower()
             try:
                 shutil.move(file_path, des_path)
                 if file_ext in manager.config.media_type:
-                    signal_qt.show_log_text("   Move movie: " + file_name + " to Movie_moved Success!")
+                    signal_qt.show_log_text(f" ✅ 移动影片: {file_name}")
                 else:
-                    signal_qt.show_log_text("   Move sub: " + file_name + " to Movie_moved Success!")
+                    signal_qt.show_log_text(f" ✅ 移动字幕: {file_name}")
             except Exception as e:
                 skip_list.append([file_name, file_path, str(e)])
         if skip_list:
-            signal_qt.show_log_text(f"\n{len(skip_list)} file(s) did not move!")
+            signal_qt.show_log_text(f" ⚠️ {len(skip_list)} 个文件未移动")
             i = 0
             for info in skip_list:
                 i += 1
-                signal_qt.show_log_text(f"[{i}] {info[0]}\n file path: {info[1]}\n {info[2]}\n")
-        signal_qt.show_log_text("Move movies finished!")
-        signal_qt.show_log_text("================================================================================")
+                signal_qt.show_log_text(f" {i}. {info[0]}\n    路径: {info[1]}\n    原因: {brief(info[2])}")
+        signal_qt.show_log_text(" ✅ 影片移动完成")
         signal_qt.reset_buttons_status.emit()
 
     # endregion
@@ -2642,6 +2726,7 @@ class MyMAinWindow(QMainWindow):
   <p><span style=" font-weight:700;">所有可用网站:</span></p>
   <li>airav_cc</li>
   <li>avbase</li>
+  <li>avfan</li>
   <li>avsex</li>
   <li>avsox</li>
   <li>cableav</li>
@@ -2660,11 +2745,14 @@ class MyMAinWindow(QMainWindow):
   <li>hscangku</li>
   <li>iqqtv</li>
   <li>jav321</li>
+  <li>javarchive</li>
   <li>javbus</li>
   <li>javday</li>
   <li>javdb</li>
   <li>javlibrary</li>
+  <li>javrate</li>
   <li>kin8</li>
+  <li>libredmm</li>
   <li>love6</li>
   <li>lulubar</li>
   <li>madouqu</li>
@@ -2745,7 +2833,6 @@ class MyMAinWindow(QMainWindow):
             executor.submit(check_and_clean_files())
         except Exception:
             signal_qt.show_traceback_log(traceback.format_exc())
-            signal_qt.show_log_text(traceback.format_exc())
 
     # 设置-字幕 为所有视频中的无字幕视频添加字幕
     def pushButton_add_sub_for_all_video_clicked(self):
@@ -2754,7 +2841,6 @@ class MyMAinWindow(QMainWindow):
             executor.submit(add_sub_for_all_video())
         except Exception:
             signal_qt.show_traceback_log(traceback.format_exc())
-            signal_qt.show_log_text(traceback.format_exc())
 
     # region 设置-下载
     # 为所有视频中的创建/删除剧照附加内容
@@ -2763,14 +2849,14 @@ class MyMAinWindow(QMainWindow):
         try:
             executor.submit(add_del_extras("add"))
         except Exception:
-            signal_qt.show_log_text(traceback.format_exc())
+            signal_qt.show_traceback_log(traceback.format_exc())
 
     def pushButton_del_all_extras_clicked(self):
         self.pushButton_show_log_clicked()  # 点按钮后跳转到日志页面
         try:
             executor.submit(add_del_extras("del"))
         except Exception:
-            signal_qt.show_log_text(traceback.format_exc())
+            signal_qt.show_traceback_log(traceback.format_exc())
 
     # 为所有视频中的创建/删除剧照副本
     def pushButton_add_all_extrafanart_copy_clicked(self):
@@ -2779,7 +2865,7 @@ class MyMAinWindow(QMainWindow):
         try:
             executor.submit(add_del_extrafanart_copy("add"))
         except Exception:
-            signal_qt.show_log_text(traceback.format_exc())
+            signal_qt.show_traceback_log(traceback.format_exc())
 
     def pushButton_del_all_extrafanart_copy_clicked(self):
         self.pushButton_show_log_clicked()  # 点按钮后跳转到日志页面
@@ -2787,7 +2873,7 @@ class MyMAinWindow(QMainWindow):
         try:
             executor.submit(add_del_extrafanart_copy("del"))
         except Exception:
-            signal_qt.show_log_text(traceback.format_exc())
+            signal_qt.show_traceback_log(traceback.format_exc())
 
     # 为所有视频中的创建/删除主题视频
     def pushButton_add_all_theme_videos_clicked(self):
@@ -2795,14 +2881,14 @@ class MyMAinWindow(QMainWindow):
         try:
             executor.submit(add_del_theme_videos("add"))
         except Exception:
-            signal_qt.show_log_text(traceback.format_exc())
+            signal_qt.show_traceback_log(traceback.format_exc())
 
     def pushButton_del_all_theme_videos_clicked(self):
         self.pushButton_show_log_clicked()  # 点按钮后跳转到日志页面
         try:
             executor.submit(add_del_theme_videos("del"))
         except Exception:
-            signal_qt.show_log_text(traceback.format_exc())
+            signal_qt.show_traceback_log(traceback.format_exc())
 
     # endregion
 
@@ -2814,7 +2900,7 @@ class MyMAinWindow(QMainWindow):
         try:
             executor.submit(update_emby_actor_info())
         except Exception:
-            signal_qt.show_log_text(traceback.format_exc())
+            signal_qt.show_traceback_log(traceback.format_exc())
 
     # 设置-演员 补全演员头像按钮
     def pushButton_add_actor_pic_clicked(self):
@@ -2823,7 +2909,7 @@ class MyMAinWindow(QMainWindow):
         try:
             executor.submit(update_emby_actor_photo())
         except Exception:
-            signal_qt.show_log_text(traceback.format_exc())
+            signal_qt.show_traceback_log(traceback.format_exc())
 
     # 设置-演员 补全演员头像按钮 kodi
     def pushButton_add_actor_pic_kodi_clicked(self):
@@ -2832,7 +2918,7 @@ class MyMAinWindow(QMainWindow):
         try:
             executor.submit(creat_kodi_actors(True))
         except Exception:
-            signal_qt.show_log_text(traceback.format_exc())
+            signal_qt.show_traceback_log(traceback.format_exc())
 
     # 设置-演员 清除演员头像按钮 kodi
     def pushButton_del_actor_folder_clicked(self):
@@ -2840,7 +2926,7 @@ class MyMAinWindow(QMainWindow):
         try:
             executor.submit(creat_kodi_actors(False))
         except Exception:
-            signal_qt.show_log_text(traceback.format_exc())
+            signal_qt.show_traceback_log(traceback.format_exc())
 
     # 设置-演员 查看演员列表按钮
     def pushButton_show_pic_actor_clicked(self):
@@ -2848,7 +2934,7 @@ class MyMAinWindow(QMainWindow):
         try:
             executor.submit(show_emby_actor_list(self.Ui.comboBox_pic_actor.currentIndex()))
         except Exception:
-            signal_qt.show_log_text(traceback.format_exc())
+            signal_qt.show_traceback_log(traceback.format_exc())
 
     # endregion
 
@@ -2984,7 +3070,7 @@ class MyMAinWindow(QMainWindow):
             )
             self.network_check_future.result()
         except Exception as e:
-            signal_qt.show_net_info(f"\n⛔️ 网络检测出现异常：{e}")
+            signal_qt.show_net_info(f" ❌ 网络检测异常: {e}")
             signal_qt.show_net_info(
                 "================================================================================\n"
             )
@@ -3016,7 +3102,7 @@ class MyMAinWindow(QMainWindow):
             self.Ui.pushButton_check_net.setText(" 停止检测 ")
             if self.network_check_cancel_event:
                 self.network_check_cancel_event.set()
-            signal_qt.show_net_info("\n⛔️ 正在停止网络检测...")
+            signal_qt.show_net_info(" ℹ️ 正在停止网络检测…")
             self.Ui.pushButton_check_net.setStyleSheet(
                 "QPushButton#pushButton_check_net{color: white;background-color:#4C6EFF;}QPushButton:hover#pushButton_check_net{color: white;background-color: rgba(76,110,255,240)}QPushButton:pressed#pushButton_check_net{color: white;background-color:#4C6EE0}"
             )
@@ -3031,11 +3117,7 @@ class MyMAinWindow(QMainWindow):
 
     # 检测网络界面日志显示
     def show_net_info(self, text):
-        try:
-            self.net_logs_show.emit(add_html_plain_text(text))
-        except Exception:
-            signal_qt.show_traceback_log(traceback.format_exc())
-            self.Ui.textBrowser_net_main.append(traceback.format_exc())
+        signal_qt.show_net_info(text)
 
     # 检查javdb cookie
     def pushButton_check_javdb_cookie_clicked(self):
@@ -3050,7 +3132,6 @@ class MyMAinWindow(QMainWindow):
             t.start()  # 启动线程,即让线程开始执行
         except Exception:
             signal_qt.show_traceback_log(traceback.format_exc())
-            signal_qt.show_log_text(traceback.format_exc())
 
     def _check_javdb_cookie(self, input_cookie: str):
         tips = "❌ 未填写 Cookie，影响 FC2 刮削！"
@@ -3102,7 +3183,7 @@ class MyMAinWindow(QMainWindow):
                         self.exec_save_config.emit()
         except Exception as e:
             tips = f"❌ 连接失败！请检查网络或代理设置！ {e}"
-            signal_qt.show_traceback_log(tips)
+            signal_qt.show_log_text(tips)
         if input_cookie:
             self.set_javdb_status.emit(tips)
             # self.Ui.pushButton_check_javdb_cookie.setEnabled(True)
@@ -3122,7 +3203,6 @@ class MyMAinWindow(QMainWindow):
             t.start()  # 启动线程,即让线程开始执行
         except Exception:
             signal_qt.show_traceback_log(traceback.format_exc())
-            signal_qt.show_log_text(traceback.format_exc())
 
     def _check_fc2ppvdb_cookie(self, input_cookie: str):
         tips = "❌ 未填写 Cookie"
@@ -3167,7 +3247,6 @@ class MyMAinWindow(QMainWindow):
             t.start()  # 启动线程,即让线程开始执行
         except Exception:
             signal_qt.show_traceback_log(traceback.format_exc())
-            self.show_log_text(traceback.format_exc())
 
     def _check_javbus_cookie(self, input_cookie: str):
         # self.Ui.pushButton_check_javbus_cookie.setEnabled(False)
@@ -3195,6 +3274,64 @@ class MyMAinWindow(QMainWindow):
         self.show_log_text(tips.replace("❌", " ❌ JavBus").replace("✅", " ✅ JavBus"))
         self.set_javbus_status.emit(tips)
         # self.Ui.pushButton_check_javbus_cookie.setEnabled(True)
+        return tips
+
+    # avfan cookie: 搜索接口已要求登录, 用首页是否出现登出入口判断登录态
+    def pushButton_check_avfan_cookie_clicked(self):
+        input_cookie = self.Ui.plainTextEdit_cookie_avfan.toPlainText().strip()
+        if not input_cookie:
+            self.set_avfan_status.emit("❌ 未填写 Cookie，无法搜索")
+            self.show_log_text(" ❌ AVFan 未填写 Cookie，可在「设置」-「网络」添加！")
+            return
+        self.set_avfan_status.emit("⏳ 正在检测中...")
+        try:
+            t = threading.Thread(target=self._check_avfan_cookie, args=(input_cookie,))
+            t.start()
+        except Exception:
+            signal_qt.show_traceback_log(traceback.format_exc())
+
+    def _check_avfan_cookie(self, input_cookie: str):
+        tips = "✅ 连接正常！"
+        headers = {"Accept-Language": "zh-CN,zh;q=0.9", "cookie": input_cookie}
+        avfan_url = manager.config.get_site_url(Website.AVFAN, "https://avfan.com") + "/zh-CN"
+
+        async def probe() -> tuple[str | None, str]:
+            # 必须用独立客户端: 全局 client 的 cookie jar 会残留上一次的登录态, 直接复用它会让无效 cookie 也显示为已登录
+            client = AsyncWebClient(
+                proxy=manager.config.proxy if manager.config.use_proxy else None,
+                retry=manager.config.retry,
+                timeout=manager.config.timeout,
+                cf_bypass_url=manager.config.cf_bypass_url,
+                cf_bypass_proxy=manager.config.cf_bypass_proxy,
+            )
+            try:
+                return await client.get_text(avfan_url, headers=headers)
+            finally:
+                await client.close()
+
+        try:
+            response, error = executor.run(probe())
+            if response is None:
+                tips = f"❌ 连接失败！请检查网络或代理设置！ {error}"
+            elif "/sign_out" in response:
+                # 页面出现登出入口, 说明站点认可了这份 cookie
+                tips = (
+                    "✅ 连接正常！Cookie 已保存！"
+                    if manager.config.avfan != input_cookie
+                    else "✅ 连接正常！Cookie 有效！"
+                )
+            elif "/sign_in" in response:
+                tips = "❌ Cookie 无效或已失效！页面仍是未登录状态"
+            else:
+                # 站点结构变化时宁可提示不确定, 也不要误判为有效或失效
+                tips = "⚠️ 未识别到登录状态，请确认 cookie 是否完整"
+        except Exception as e:
+            tips = f"❌ 连接失败！请检查网络或代理设置！ {e}"
+
+        if tips.startswith("✅") and manager.config.avfan != input_cookie:
+            self.exec_save_config.emit()
+        self.show_log_text(tips.replace("❌", " ❌ AVFan").replace("✅", " ✅ AVFan"))
+        self.set_avfan_status.emit(tips)
         return tips
 
     # endregion
@@ -3314,8 +3451,9 @@ class MyMAinWindow(QMainWindow):
         )
         Flags.file_mode = FileMode.Default
         self.threads_list = []
-        if len(Flags.failed_list):
-            self.Ui.pushButton_scraper_failed_list.setText(f"一键重新刮削当前 {len(Flags.failed_list)} 个失败文件")
+        failed_session_count = len(Flags.failed_session)
+        if failed_session_count:
+            self.Ui.pushButton_scraper_failed_list.setText(f"一键重新刮削本次运行失败的 {failed_session_count} 个文件")
         else:
             self.Ui.pushButton_scraper_failed_list.setText("当有失败任务时，点击可以一键刮削当前失败列表")
 
@@ -3338,7 +3476,7 @@ class MyMAinWindow(QMainWindow):
 
     def auto_start(self):
         if Switch.AUTO_START in manager.config.switch_on:
-            signal_qt.show_log_text("\n\n 🍔 已启用「软件启动后自动刮削」！即将开始自动刮削！")
+            signal_qt.show_log_text("\n\n ℹ️ 已启用「软件启动后自动刮削」！即将开始自动刮削！")
             self.pushButton_start_scrape_clicked()
 
     # endregion
@@ -3350,6 +3488,7 @@ MyMAinWindow.save_config = save_config
 MyMAinWindow.Init_QSystemTrayIcon = Init_QSystemTrayIcon
 MyMAinWindow.Init_Ui = Init_Ui
 MyMAinWindow.Init_Singal = Init_Singal
+MyMAinWindow.refresh_log_views_config = refresh_log_views_config
 MyMAinWindow.init_QTreeWidget = init_QTreeWidget
 MyMAinWindow.set_style = set_style
 MyMAinWindow.set_dark_style = set_dark_style

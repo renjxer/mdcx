@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from mdcx.config.enums import DownloadableFile, FixedScrapingType, HDPicSource, KeepableFile, Website
+from mdcx.config.enums import DownloadableFile, EmbyAction, FixedScrapingType, HDPicSource, KeepableFile, Website
 from mdcx.config.models import DEFAULT_FIELD_SITE_PRIORITY, Config
 from mdcx.config.resource_policy import resource_policy
 from mdcx.config.v1 import ConfigV1
@@ -153,8 +153,21 @@ def test_config_default_site_priorities_follow_current_frontend_defaults():
         Website.JAV321,
         Website.DMM,
         Website.AVBASE,
+        Website.JAVRATE,
+        Website.AVFAN,
+        Website.JAVARCHIVE,
+        Website.LIBREDMM,
     ]
-    assert config.website_wuma == [Website.MISSAV, Website.MMTV, Website.AVSOX]
+    assert config.website_wuma == [
+        Website.MISSAV,
+        Website.CARIBBEANCOM,
+        Website.CARIBBEANCOMPR,
+        Website.HEYZO,
+        Website.MMTV,
+        Website.AVSOX,
+        Website.JAVRATE,
+        Website.JAVARCHIVE,
+    ]
     assert config.website_suren == [
         Website.MGSTAGE,
         Website.JAVBUS,
@@ -163,7 +176,7 @@ def test_config_default_site_priorities_follow_current_frontend_defaults():
         Website.AVBASE,
         Website.MMTV,
     ]
-    assert config.website_fc2 == [Website.FC2, Website.MMTV, Website.FC2HUB, Website.FC2CLUB]
+    assert config.website_fc2 == [Website.FC2, Website.MMTV, Website.FC2HUB, Website.FC2CLUB, Website.JAVARCHIVE]
     assert config.website_oumei == [Website.THEPORNDB]
     assert config.website_guochan == [
         Website.CNMDB,
@@ -181,11 +194,16 @@ def test_config_default_site_priorities_follow_current_frontend_defaults():
         Website.JAV321,
         Website.JAVBUS,
         Website.MISSAV,
+        Website.JAVRATE,
+        Website.AVFAN,
+        Website.JAVARCHIVE,
+        Website.LIBREDMM,
     ]
     assert config.get_type_field_config(FixedScrapingType.FC2, CrawlerResultFields.TITLE).site_prority == [
         Website.MMTV,
         Website.FC2HUB,
         Website.FC2,
+        Website.JAVARCHIVE,
     ]
 
 
@@ -208,7 +226,7 @@ def test_removed_hd_pic_sources_are_filtered_from_old_config():
     config = Config.model_validate(data)
 
     assert config.download_hd_pics == [HDPicSource.AMAZON]
-    assert config.config_version == 2
+    assert config.config_version == 4
     assert "google_used" not in data
     assert "google_exclude" not in data
 
@@ -222,6 +240,36 @@ def test_old_config_gets_default_amazon_strict_pic_verify():
     assert config.amazon_skip_poster_size_precheck is False
     assert config.amazon_strict_pic_verify is False
     assert config.field_priority_try_all_images is False
+
+
+def test_old_config_gets_default_skip_failed_files():
+    """#126: 旧配置没有 skip_failed_files 时按默认值开启加载。"""
+    data = {"config_version": 1}
+
+    Config.update(data)
+    config = Config.model_validate(data)
+
+    assert config.skip_failed_files is True
+
+
+def test_old_config_gets_default_avfan_cookie():
+    """avfan 新增 cookie 字段后, 旧配置没有该字段时按空字符串加载, 不影响已有配置。"""
+    data = {"config_version": 1}
+
+    Config.update(data)
+    config = Config.model_validate(data)
+
+    assert config.avfan == ""
+
+
+def test_skip_failed_files_can_be_disabled():
+    data = Config().model_dump(mode="json")
+    data["skip_failed_files"] = False
+
+    Config.update(data)
+    config = Config.model_validate(data)
+
+    assert config.skip_failed_files is False
 
 
 def test_frontend_field_priority_fields_include_legacy_configurable_fields():
@@ -290,3 +338,46 @@ def test_braced_naming_templates_are_migrated_to_jinja2_syntax():
 
     assert data["naming_file"] == "{{ number }}{% if studio %} [{{ studio }}]{% endif %} {{ definition }}"
     Config.model_validate(data)
+
+
+def test_legacy_config_gets_ai_fix_switch_enabled():
+    """v2 及更早的配置里没有 AI 优化开关, 迁移后应默认开启以保持原有行为。"""
+    data = {"config_version": 2, "emby_on": ["actor_photo_net", "actor_photo_miss"]}
+
+    Config.update(data)
+    config = Config.model_validate(data)
+
+    assert EmbyAction.ACTOR_PHOTO_AI_FIX in config.emby_on
+    assert config.config_version == 4
+
+
+def test_v3_config_keeps_ai_fix_disabled_by_user():
+    """已经升到 v3 的配置里没有这个值, 说明是用户主动取消勾选, 不能每次加载又加回去。"""
+    data = {"config_version": 3, "emby_on": ["actor_photo_net"]}
+
+    Config.update(data)
+    config = Config.model_validate(data)
+
+    assert EmbyAction.ACTOR_PHOTO_AI_FIX not in config.emby_on
+
+
+def test_v3_config_migrates_tmdb_key_with_empty_default():
+    data = {"config_version": 3}
+
+    Config.update(data)
+    config = Config.model_validate(data)
+
+    assert config.config_version == 4
+    assert config.tmdb_api_key == ""
+
+
+def test_tmdb_key_migration_trims_and_normalizes_invalid_values():
+    data = {"config_version": 4, "tmdb_api_key": "  test-key  "}
+
+    Config.update(data)
+    config = Config.model_validate(data)
+    assert config.tmdb_api_key == "test-key"
+
+    invalid_data = {"config_version": 4, "tmdb_api_key": 123}
+    Config.update(invalid_data)
+    assert Config.model_validate(invalid_data).tmdb_api_key == ""

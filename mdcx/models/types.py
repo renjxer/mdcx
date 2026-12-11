@@ -278,7 +278,8 @@ class BaseCrawlerResult:
             publisher="",
             release="",
             runtime="",
-            score="0.0",
+            # 空值必须是空字符串: 字段合并以「当前值为空」作为首次写入条件, 用 "0.0" 会导致评分永远写不进去
+            score="",
             series="",
             studio="",
             tags=[],
@@ -313,10 +314,17 @@ class CrawlerResult(BaseCrawlerResult):
 
 @dataclass
 class CrawlerDebugInfo:
+    """
+    单个爬虫的调试信息.
+
+    search_urls/detail_urls 统一为「始终可追加」的列表: 各爬虫会在不同分支直接 append
+    自己的 URL, 若默认值为 None, 未走赋值分支时就会抛 AttributeError.
+    """
+
     execution_time: float = 0.0
     error: Exception | None = None
-    search_urls: list[str] | None = None
-    detail_urls: list[str] | None = None
+    search_urls: list[str] = field(default_factory=list)
+    detail_urls: list[str] = field(default_factory=list)
     logs: list[str] = field(default_factory=list)
 
 
@@ -343,6 +351,8 @@ class CrawlersResult(BaseCrawlerResult):
     amazon_orginaltitle_actor: str  # 用于 Amazon 搜索的原始标题中的演员
     thumb_list: list[tuple[str, str]]  # 所有来源的缩略图URL列表
     poster_list: list[tuple[str, str, bool]]  # 所有来源的海报URL列表(来源, URL, 是否直下)
+    # 已请求站点的剧照候选(来源, 剧照URL列表)，按剧照优先级排序；空列表表示该来源已请求但无剧照
+    extrafanart_list: list[tuple[str, list[str]]]
     originaltitle_amazon: str  # 用于 Amazon 搜索的原始标题
     amazon_raw_director: str  # Amazon 标题清洗用导演（未映射）
     amazon_raw_studio: str  # Amazon 标题清洗用制作商（未映射）
@@ -374,6 +384,7 @@ class CrawlersResult(BaseCrawlerResult):
             amazon_orginaltitle_actor="",
             thumb_list=[],
             poster_list=[],
+            extrafanart_list=[],
             originaltitle_amazon="",
             amazon_raw_director="",
             amazon_raw_studio="",

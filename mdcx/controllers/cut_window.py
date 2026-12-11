@@ -13,7 +13,7 @@ from ..config.enums import DownloadableFile
 from ..config.manager import manager
 from ..config.models import MarkType
 from ..core.file import get_file_info_v2
-from ..core.mosaic import has_leak_mark, has_umr_mark, has_uncensored_mark, is_censored_mosaic
+from ..core.mosaic import has_leak_mark, has_ltx_mark, has_umr_mark, has_uncensored_mark, is_censored_mosaic
 from ..utils import executor
 from ..utils.file import delete_file_sync
 from ..views.posterCutTool import Ui_Dialog_cut_poster
@@ -362,7 +362,11 @@ class CutWindow(QDialog):
                         self.Ui.radioButton_add_censored.setChecked(True)
                 elif has_umr_mark(mosaic):
                     if MarkType.UMR in mark_type:
-                        self.Ui.radioButton_add_umr.setChecked(True)
+                        # LTX 破解使用专属水印选项，普通破解仍回显为「破解」
+                        if has_ltx_mark(json_data.destroyed):
+                            self.Ui.radioButton_add_ltx.setChecked(True)
+                        else:
+                            self.Ui.radioButton_add_umr.setChecked(True)
                     elif MarkType.UNCENSORED in mark_type:
                         self.Ui.radioButton_add_uncensored.setChecked(True)
                 elif has_leak_mark(mosaic):
@@ -454,6 +458,8 @@ class CutWindow(QDialog):
             mark_list.append("字幕")
         if self.Ui.radioButton_add_censored.isChecked():
             mark_list.append("有码")
+        elif self.Ui.radioButton_add_ltx.isChecked():
+            mark_list.append("LTX")
         elif self.Ui.radioButton_add_umr.isChecked():
             mark_list.append("破解")
         elif self.Ui.radioButton_add_leak.isChecked():
@@ -465,7 +471,7 @@ class CutWindow(QDialog):
         try:
             img = Image.open(img_path)
         except Exception:
-            self.main_window.show_log_text(f"{traceback.format_exc()}\n Open Pic: {img_path}")
+            self.main_window.show_log_text(f"{traceback.format_exc()}\n 图片: {img_path}")
             return False
         img = img.convert("RGB")
         img_new_png = img.crop((self.c_x, self.c_y, self.c_x2, self.c_y2))
@@ -473,7 +479,7 @@ class CutWindow(QDialog):
             if os.path.exists(self.cut_poster_path):
                 delete_file_sync(self.cut_poster_path)
         except Exception as e:
-            self.main_window.show_log_text(" 🔴 Failed to remove old poster!\n    " + str(e))
+            self.main_window.show_log_text(" ❌ 删除旧封面失败\n    " + str(e))
             return False
         img_new_png.save(self.cut_poster_path, quality=95, subsampling=0)
         # poster加水印

@@ -14,6 +14,7 @@ from ..config.resource_policy import resource_policy
 from ..gen.field_enums import CrawlerResultFields
 from ..manual import ManualConfig
 from ..models.log_buffer import LogBuffer
+from ..models.log_style import seconds
 from ..models.types import CrawlersResult, FileInfo, OtherInfo
 from ..number import get_number_letters
 from ..signals import signal
@@ -28,6 +29,36 @@ from .tag_priority import prioritize_nfo_tags
 def get_external_id_tag_name(site: Website | str) -> str:
     site_name = re.sub(r"^\d+", "", str(site))
     return f"{site_name or 'site'}id"
+
+
+def _strip_number_prefix(text: str, number: str) -> str:
+    """
+    剥离标题开头的番号前缀, 将 NFO 的 title(模板产物) 还原为纯标题.
+
+    写入 NFO 时 title 由 update_titletemplate 渲染, 默认模板为 `[番号]标题`,
+    用户也可能配置成 `【番号】标题` 或 `番号 标题`. 读取时若只替换 `番号+空格`,
+    带括号的前缀就剥不掉, 写回时会再叠一层, 导致反复整理时番号不断累积.
+
+    这里按「独立 token」匹配并循环剥离, 既能处理各种包裹形式, 也能把历史上
+    已经叠加多层的标题一次性收敛.
+    """
+    value = (text or "").strip()
+    prefix = (number or "").strip()
+    if not value or not prefix:
+        return value
+
+    escaped = re.escape(prefix)
+    pattern = re.compile(
+        rf"^\s*(?:[\[【(（]\s*{escaped}\s*[\]】)）][\s\-_]*|{escaped}(?:[\s\-_]+|$))\s*",
+        re.IGNORECASE,
+    )
+
+    # 历史数据可能已经叠加了多层前缀, 逐层剥离直到不再命中
+    previous = None
+    while value and value != previous:
+        previous = value
+        value = pattern.sub("", value, count=1)
+    return value.strip()
 
 
 async def write_nfo(file_info: FileInfo, data: CrawlersResult, nfo_file: Path, output_dir: Path, update=False) -> bool:
@@ -50,7 +81,7 @@ async def write_nfo(file_info: FileInfo, data: CrawlersResult, nfo_file: Path, o
                 await delete_file_async(nfo_file)
             return True
 
-        LogBuffer.log().write(f"\n 🍀 Nfo done! (old)({get_used_time(start_time)}s)")
+        LogBuffer.log().write(f"\n ✅ NFO 完成 沿用本地  {seconds(get_used_time(start_time))}")
         return True
 
     if manager.config.main_mode == 3 or manager.config.main_mode == 4:
@@ -205,8 +236,10 @@ async def write_nfo(file_info: FileInfo, data: CrawlersResult, nfo_file: Path, o
         write_text_element(code, "num", number)
 
         # 输出标题
-        if cd_part and NfoInclude.TITLE_CD in nfo_include_new:
-            nfo_title += " " + cd_part[1:].upper()
+        # 读取模式会把已有 NFO 的 title 原样带回来, 已带 CD 后缀时不再重复追加
+        cd_suffix = cd_part[1:].upper() if cd_part else ""
+        if cd_suffix and NfoInclude.TITLE_CD in nfo_include_new and not nfo_title.upper().endswith(" " + cd_suffix):
+            nfo_title += " " + cd_suffix
         write_text_element(code, "title", nfo_title)
 
         # 输出原标题
@@ -356,13 +389,12 @@ async def write_nfo(file_info: FileInfo, data: CrawlersResult, nfo_file: Path, o
 
         async with aiofiles.open(nfo_file, "w", encoding="UTF-8") as f:
             await f.write(code.getvalue())
-            LogBuffer.log().write(f"\n 🍀 Nfo done! (new)({get_used_time(start_time)}s)")
+            LogBuffer.log().write(f"\n ✅ NFO 完成 新增  {seconds(get_used_time(start_time))}")
             return True
 
     except Exception as e:
-        LogBuffer.log().write(f"\n 🔴 Nfo failed! \n     {str(e)}")
+        LogBuffer.log().write(f"\n ❌ NFO 写入失败 \n     {str(e)}")
         signal.show_traceback_log(traceback.format_exc())
-        signal.show_log_text(traceback.format_exc())
         return False
 
 
@@ -393,7 +425,8 @@ async def get_nfo_data(file_path: Path, movie_number: str) -> tuple[CrawlersResu
         json_data.outline = file_path.name
         json_data.tag = str(file_path)
         return None, None
-    title = re.sub(r" (CD)?\d{1}$", "", title)
+    # 只剥离本工具写出的 CD 分集后缀, 避免误删标题末尾的普通数字(如「…中出し 3」)
+    title = re.sub(r" CD\d{1,2}$", "", title, flags=re.IGNORECASE)
 
     # 获取其他数据
     originaltitle = "".join(xml_nfo.xpath("//originaltitle/text()"))
@@ -401,8 +434,8 @@ async def get_nfo_data(file_path: Path, movie_number: str) -> tuple[CrawlersResu
     if not number:
         number = movie_number
     letters = get_number_letters(number)
-    title = title.replace(number + " ", "").strip()
-    originaltitle = originaltitle.replace(number + " ", "").strip()
+    title = _strip_number_prefix(title, number)
+    originaltitle = _strip_number_prefix(originaltitle, number)
     originaltitle_amazon = originaltitle
     if originaltitle:
         for key, value in ManualConfig.SPECIAL_WORD.items():
@@ -555,6 +588,5 @@ async def get_nfo_data(file_path: Path, movie_number: str) -> tuple[CrawlersResu
     info.poster_path = poster_path
     info.thumb_path = thumb_path
     info.fanart_path = fanart_path
-    LogBuffer.log().write(f"\n 📄 [NFO] {local_nfo_name}")
-    signal.show_traceback_log(f"{number} {json_data.mosaic}")
+    LogBuffer.log().write(f"\n 📄 NFO {local_nfo_name}")
     return json_data, info

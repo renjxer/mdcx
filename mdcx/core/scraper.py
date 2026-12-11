@@ -1,6 +1,7 @@
 import asyncio
 import time
 import traceback
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -21,7 +22,15 @@ from ..base.file import (
     save_success_list,
 )
 from ..base.image import extrafanart_copy2, extrafanart_extras_copy
-from ..config.enums import DownloadableFile, EmbyAction, FixedScrapingType, KeepableFile, ReadMode, Switch
+from ..config.enums import (
+    DownloadableFile,
+    EmbyAction,
+    FixedScrapingType,
+    KeepableFile,
+    ReadMode,
+    Switch,
+    UpscaleTarget,
+)
 from ..config.extend import get_movie_path_setting, parse_media_paths
 from ..config.manager import manager
 from ..config.resources import resources
@@ -29,6 +38,30 @@ from ..crawler import CrawlerProvider
 from ..models.enums import FileMode
 from ..models.flags import FileDoneDict, Flags
 from ..models.log_buffer import LogBuffer
+from ..models.log_hub import LEVEL_DEBUG, set_log_number, set_task_progress
+from ..models.log_style import (
+    ICON_ERROR,
+    ICON_INFO,
+    ICON_NOTE,
+    ICON_SKIP,
+    ICON_SUCCESS,
+    ICON_TIME,
+    ICON_WARN,
+    STAGE_CRAWL,
+    STAGE_DONE,
+    STAGE_FAIL,
+    STAGE_IMAGE,
+    STAGE_MOVE,
+    STAGE_NFO,
+    STAGE_START,
+    STAGE_TRANSLATE,
+    block_footer,
+    block_title,
+    brief,
+    format_duration,
+    render_summary,
+    seconds,
+)
 from ..models.types import CrawlersResult, FileInfo, OtherInfo, ScrapeResult, ShowData
 from ..signals import signal
 from ..tools.emby_actor_image import update_emby_actor_photo
@@ -38,11 +71,12 @@ from ..utils.dataclass import update
 from ..utils.file import copy_file_async, move_file_async
 from ..utils.path import is_any_descendant
 from .file import creat_folder, deal_old_files, get_file_info_v2, get_output_name, move_movie
-from .file_crawler import FileScraper, classify_existing_scrape_result, classify_scrape_task
+from .file_crawler import FileScraper, ScrapeClassification, classify_existing_scrape_result, classify_scrape_task
 from .image import add_mark
 from .media_resource import MediaResourceContext
 from .nfo import get_nfo_data, write_nfo
 from .translate import translate_actor, translate_info, translate_title_outline
+from .upscale import upscale_images
 from .utils import (
     add_definition_tag,
     deal_some_field,
@@ -146,6 +180,22 @@ class Scraper:
         finally:
             await self.crawler_provider.close()
 
+    def _skip_session_failed(self, movie_list: list[Path]) -> list[Path]:
+        """
+        过滤掉本次运行中已经失败且文件未变化的项目.
+
+        失败记录只保存在内存中(见 Flags.failed_session), 重启程序即清空;
+        同一文件被替换(大小或修改时间变化)后会重新进入刮削队列.
+        """
+        if not manager.config.skip_failed_files or not Flags.failed_session:
+            return movie_list
+
+        kept = [path for path in movie_list if not Flags.is_failed_in_session(path)]
+        skipped_count = len(movie_list) - len(kept)
+        if skipped_count:
+            signal.show_log_text(f" {ICON_SKIP} 跳过 {skipped_count} 个本次运行中已失败的文件（重启程序后重置）")
+        return kept
+
     async def _run(self, file_mode: FileMode, movie_list: list[Path] | None) -> None:
         Flags.reset()
         if movie_list is None:
@@ -164,16 +214,16 @@ class Scraper:
         # 日志页面显示开始时间
         Flags.start_time = time.time()
         if file_mode == FileMode.Single:
-            signal.show_log_text("🍯 🍯 🍯 NOTE: 当前是单文件刮削模式！")
+            signal.show_log_text(f"{ICON_NOTE} 当前为单文件刮削模式")
         elif file_mode == FileMode.Again:
-            signal.show_log_text(f"🍯 🍯 🍯 NOTE: 开始重新刮削！！！ 刮削文件数量（{len(movie_list)})")
+            signal.show_log_text(f"{ICON_NOTE} 开始重新刮削，共 {len(movie_list)} 个文件")
             n = 0
             for each_f, each_i in Flags.new_again_dic.items():
                 n += 1
                 if each_i[0]:
-                    signal.show_log_text(f"{n} 🖥 File path: {each_f}\n 🚘 File number: {each_i[0]}")
+                    signal.show_log_text(f" {n}. {each_f}\n    番号: {each_i[0]}")
                 else:
-                    signal.show_log_text(f"{n} 🖥 File path: {each_f}\n 🌐 File url: {each_i[1]}")
+                    signal.show_log_text(f" {n}. {each_f}\n    链接: {each_i[1]}")
 
         # 获取设置的媒体目录、失败目录、成功目录
         path_settings = get_movie_path_setting()
@@ -182,7 +232,7 @@ class Scraper:
 
         # 获取待刮削文件列表的相关信息
         if not movie_list:
-            signal.show_log_text("\n ⏰ Start time: " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()))
+            signal.show_log_text(f"{ICON_TIME} 开始时间: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}")
             movie_list = []
             scan_movie_paths = movie_paths if file_mode == FileMode.Default else [movie_path]
             for media_path in scan_movie_paths:
@@ -197,8 +247,9 @@ class Scraper:
                     )
                     scan_path = current_paths.softlink_path
                 movie_list.extend(await get_movie_list(file_mode, scan_path, scan_ignore_dirs))
+            movie_list = self._skip_session_failed(movie_list)
         else:
-            signal.show_log_text("\n ⏰ Start time: " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()))
+            signal.show_log_text(f"{ICON_TIME} 开始时间: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}")
         Flags.remain_list = movie_list.copy()
         Flags.can_save_remain = True
 
@@ -208,18 +259,20 @@ class Scraper:
         if task_count:
             Flags.count_claw += 1
             if manager.config.main_mode == 4:
-                signal.show_log_text(f" 🕷 当前为读取模式，并发数（{thread_number}），线程延时（0）秒...")
+                signal.show_log_text(f"{ICON_INFO} 读取模式，并发 {thread_number}，无延时")
             else:
                 if task_count < thread_number:
                     thread_number = task_count
-                signal.show_log_text(f" 🕷 开启异步并发，并发数（{thread_number}），线程延时（{thread_time}）秒...")
+                signal.show_log_text(f"{ICON_INFO} 异步并发 {thread_number}，线程延时 {thread_time} 秒")
             if Switch.REST_SCRAPE in manager.config.switch_on and manager.config.main_mode != 4:
                 signal.show_log_text(
-                    f'<font color="brown"> 🍯 间歇刮削 已启用，连续刮削 {manager.config.rest_count} 个文件后，将自动休息 {Flags.rest_time_convert} 秒...</font>'
+                    f"{ICON_NOTE} 间歇刮削已启用：每 {manager.config.rest_count} 个文件休息 {Flags.rest_time_convert} 秒"
                 )
 
             if task_count > thread_number * 1000:
-                signal.show_log_text(f" ⚠ 待刮削任务较多（{task_count}），已启用渐进式任务调度以降低内存峰值。")
+                signal.show_log_text(
+                    f" {ICON_WARN} 待刮削任务较多（{task_count}），已启用渐进式任务调度以降低内存峰值。"
+                )
 
             Flags.next_start_time = time.time()
 
@@ -227,15 +280,13 @@ class Scraper:
             await self._run_tasks_with_limit(movie_list, task_count, thread_number)
             if Flags.scrape_done < task_count and not (signal.stop or Flags.stop_requested):
                 message = f"刮削异常提前结束：已完成 {Flags.scrape_done}/{task_count}，剩余 {task_count - Flags.scrape_done} 个任务未执行"
-                signal.show_traceback_log(message)
-                signal.show_log_text(f" 🔴 {message}")
+                signal.show_log_text(f" {ICON_ERROR} {message}")
                 raise UnexpectedScrapeCancellation(message)
             signal.label_result.emit(f" 刮削中：0 成功：{Flags.succ_count} 失败：{Flags.fail_count}")
             await save_success_list()  # 保存成功列表
             if signal.stop or Flags.stop_requested:
                 return
 
-        signal.show_log_text("================================================================================")
         for media_path in movie_paths:
             current_paths = (
                 path_settings if media_path == movie_path else get_movie_path_setting(movie_path_override=media_path)
@@ -243,33 +294,23 @@ class Scraper:
             clean_path = current_paths.softlink_path if manager.config.scrape_softlink_path else media_path
             await _clean_empty_fodlers(clean_path, file_mode)
         end_time = time.time()
-        used_time = str(round((end_time - Flags.start_time), 2))
-        average_time = str(round((end_time - Flags.start_time) / task_count, 2)) if task_count else used_time
+        used_seconds = max(0.0, end_time - Flags.start_time)
         signal.exec_set_processbar.emit(0)
-        signal.set_label_file_path.emit(f"🎉 恭喜！全部刮削完成！共 {task_count} 个文件！用时 {used_time} 秒")
-        signal.show_traceback_log(
-            f"🎉 All finished!!! Total {task_count} , Success {Flags.succ_count} , Failed {Flags.fail_count} "
+        signal.set_label_file_path.emit(
+            f"🎉 恭喜！全部刮削完成！共 {task_count} 个文件！用时 {format_duration(used_seconds)}"
         )
+        # 汇总块统一由 render_summary 渲染: 完成与手动停止共用同一套字段, 不再各写一份
         signal.show_log_text(
-            f" 🎉🎉🎉 All finished!!! Total {task_count} , Success {Flags.succ_count} , Failed {Flags.fail_count} "
+            render_summary(
+                "刮削完成",
+                total=task_count,
+                success=Flags.succ_count,
+                failed=Flags.fail_count,
+                start_ts=Flags.start_time,
+                end_ts=end_time,
+                failures=Flags.failed_list,
+            )
         )
-        signal.show_log_text("================================================================================")
-        if Flags.failed_list:
-            signal.show_log_text("    *** Failed results ****")
-            for i in range(len(Flags.failed_list)):
-                fail_path, fail_reson = Flags.failed_list[i]
-                signal.show_log_text(f" 🔴 {i + 1} {fail_path}\n    {fail_reson}")
-                signal.show_log_text("================================================================================")
-        signal.show_log_text(
-            " ⏰ Start time".ljust(15) + ": " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(Flags.start_time))
-        )
-        signal.show_log_text(
-            " 🏁 End time".ljust(15) + ": " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(end_time))
-        )
-        signal.show_log_text(" ⏱ Used time".ljust(15) + f": {used_time}S")
-        signal.show_log_text(" 📺 Movies num".ljust(15) + f": {task_count}")
-        signal.show_log_text(" 🍕 Per time".ljust(15) + f": {average_time}S")
-        signal.show_log_text("================================================================================")
         signal.show_scrape_info(f"🎉 刮削完成 {task_count}/{task_count}")
 
         # auto run after scrape
@@ -287,10 +328,9 @@ class Scraper:
             await self._run(FileMode.Again, new_movie_list)
             return
         if Switch.AUTO_EXIT in manager.config.switch_on:
-            signal.show_log_text("\n\n 🍔 已启用「刮削后自动退出软件」！")
-            count = 5
-            for i in range(count):
-                signal.show_log_text(f" {count - i} 秒后将自动退出！")
+            signal.show_log_text(f"{ICON_NOTE} 已启用「刮削后自动退出软件」，5 秒后退出")
+            for i in range(5, 0, -1):
+                signal.show_log_text(f" {ICON_TIME} {i} 秒后自动退出…")
                 await asyncio.sleep(1)
             await self.crawler_provider.close()
             signal.exec_exit_app.emit()
@@ -317,11 +357,13 @@ class Scraper:
 
         # 非第一个加延时
         Flags.scrape_starting += 1
-        count = Flags.scrape_starting
+        task_seq = Flags.scrape_starting
+        count = task_seq
+        # 里程碑日志的 [序号/总数] 前缀取自这里, 深层调用点也能拿到
+        set_task_progress(task_seq, count_all)
         thread_time = manager.config.thread_time
         if count == 1 or thread_time == 0 or manager.config.main_mode == 4:
             Flags.next_start_time = time.time()
-            signal.show_log_text(f" 🕷 {get_current_time()} 开始刮削：{Flags.scrape_starting}/{count_all} {show_name}")
             thread_time = 0
         else:
             Flags.next_start_time += thread_time
@@ -337,8 +379,6 @@ class Scraper:
                 await asyncio.sleep(1)
 
         Flags.scrape_started += 1
-        if count > 1 and thread_time != 0:
-            signal.show_log_text(f" 🕷 {get_current_time()} 开始刮削：{Flags.scrape_started}/{count_all} {show_name}")
 
         start_time = time.time()
         file_mode = Flags.file_mode
@@ -347,6 +387,10 @@ class Scraper:
         file_info = await get_file_info_v2(file_path)
         number = file_info.number
         origin_number = number
+        # 标记番号上下文: 本任务后续的业务日志与网络请求日志都会带上这个来源
+        set_log_number(number)
+        # 番号到手后才输出「开始」里程碑: 前缀里要有番号, 用户才能追踪到具体任务
+        signal.show_milestone(ICON_INFO, STAGE_START)
         folder_old_path = file_info.folder_path
         file_show_name = file_info.file_show_name
         file_show_path = file_info.file_show_path
@@ -361,16 +405,15 @@ class Scraper:
         signal.label_result.emit(
             f" 刮削中：{Flags.scrape_started - Flags.succ_count - Flags.fail_count} 成功：{Flags.succ_count} 失败：{Flags.fail_count}"
         )
-        LogBuffer.log().write("\n" + "👆" * 50)
-        LogBuffer.log().write("\n 🙈 [file] " + str(file_info.file_path))
-        LogBuffer.log().write("\n 🚘 [number] " + number)
+        # 详情块块头: 写番号而不是 50 个箭头, 块被其他任务的实时行隔开时仍能认出归属
+        LogBuffer.log().write("\n" + block_title(number, task_seq, count_all))
+        LogBuffer.log().write("\n 📁 文件: " + str(file_info.file_path))
+        LogBuffer.log().write("\n 🔢 番号: " + number)
 
         # 如果指定了单一网站，进行提示
         website_single = manager.config.website_single
         if manager.config.scrape_like == "single" and file_mode != FileMode.Single and manager.config.main_mode != 4:
-            LogBuffer.log().write(
-                f"\n 😸 [Note] You specified 「 {website_single} 」, some videos may not have results! "
-            )
+            LogBuffer.log().write(f"\n ℹ️ 已指定单一站点「{website_single}」，部分影片可能没有结果")
 
         # 获取刮削数据
         json_data = None
@@ -380,6 +423,7 @@ class Scraper:
             if json_data and other:
                 if manager.config.main_mode == 4:
                     number = json_data.number  # 读取模式且存在nfo时，可能会导致movie_number改变，需要更新
+                    set_log_number(number)
                 Flags.json_data_dic.update({number: ScrapeResult(file_info, json_data, other)})
                 for status_number in (origin_number, number):
                     if status_number in Flags.json_get_status and Flags.json_get_status[status_number] is None:
@@ -391,8 +435,7 @@ class Scraper:
                 Flags.json_get_status[origin_number] = False
             self._check_stop(show_name)
             signal.show_traceback_log(traceback.format_exc())
-            signal.show_log_text(traceback.format_exc())
-            LogBuffer.error().write("scrape file error: " + str(e))
+            LogBuffer.error().write("刮削文件出错: " + str(e))
             LogBuffer.log().write("\n" + traceback.format_exc())
 
         # 显示刮削数据
@@ -424,23 +467,34 @@ class Scraper:
                     + ("-" if file_info.definition else "")
                     + file_info.definition
                 )
-                signal.show_list_name("fail", show_data, number)
-                if e := LogBuffer.error().get():
-                    LogBuffer.log().write(f"\n 🔴 [Failed] Reason: {e}")
-                    if "WinError 5" in e:
-                        LogBuffer.log().write(
-                            "\n 🔴 该问题为权限问题：请尝试以管理员身份运行，同时关闭其他正在运行的Python脚本！"
-                        )
+                # 先取出错误信息: 移动失败文件时会把它里面的路径改写为 failed 目录
+                error_info = LogBuffer.error().get()
                 failed_folder = get_movie_path_setting(file_path).failed_folder
                 fail_file_path = await move_file_to_failed_folder(failed_folder, file_path, folder_old_path)
-                Flags.failed_list.append((fail_file_path, LogBuffer.error().get()))
-                await self._failed_file_info_show(str(Flags.fail_count), fail_file_path, LogBuffer.error().get())
+                # 文件已移动到 failed 目录, 同步回写路径, 否则列表项会一直指向已不存在的旧路径,
+                # 导致后续播放/重新刮削/删除都提示「没有目标文件」
+                if fail_file_path != file_path:
+                    file_info.file_path = fail_file_path
+                    file_info.folder_path = fail_file_path.parent
+                    LogBuffer.log().write(f"\n ⚠️ 失败文件路径已同步: {fail_file_path}")
+                # 移动成功时 LogBuffer 中的错误信息已替换为 failed 目录下的新路径, 优先展示它
+                display_error = LogBuffer.error().get() or error_info
+
+                signal.show_list_name("fail", show_data, number)
+                if display_error:
+                    LogBuffer.log().write(f"\n    失败原因: {display_error}")
+                    if "WinError 5" in display_error:
+                        LogBuffer.log().write(
+                            "\n ℹ️ 该问题为权限问题：请尝试以管理员身份运行，同时关闭其他正在运行的Python脚本！"
+                        )
+                Flags.failed_list.append((fail_file_path, display_error))
+                Flags.record_failed_file(fail_file_path)
+                await self._failed_file_info_show(str(Flags.fail_count), fail_file_path, display_error)
                 signal.view_failed_list_settext.emit(f"失败 {Flags.fail_count}")
         except Exception as e:
             self._check_stop(show_name)
             signal.show_traceback_log(traceback.format_exc())
-            signal.show_log_text(traceback.format_exc())
-            signal.show_log_text(str(e))
+            signal.show_log_text(f" {ICON_ERROR} 处理刮削数据失败: {brief(e)}")
 
         # 显示刮削结果
         try:
@@ -449,29 +503,35 @@ class Scraper:
             progress_value = count / count_all * 100
             progress_percentage = f"{progress_value:.2f}%"
             used_time = get_used_time(start_time)
-            scrape_info_begin = f"{count:d}/{count_all:d} ({progress_percentage}) round({Flags.count_claw}) {split_path(file_path)[1]}    新的刮削线程"
-            scrape_info_begin = "\n\n\n" + "👇" * 50 + "\n" + scrape_info_begin
-            scrape_info_after = f"\n 🕷 {get_current_time()} {count}/{count_all} {split_path(file_path)[1]} 刮削完成！用时 {used_time} 秒！"
+            fail_reason = LogBuffer.error().get()
+
+            # 详情块: 块头带番号, 整块一次写入 (LogHub.write 在锁内追加, 不会被别的任务插进中间)。
+            # 降为 DEBUG 只影响「没有图标」的行, 块内的 ❌ 失败行仍然是 ERROR。
+            detail_head = block_title(number, task_seq, count_all)
+            detail_tail = block_footer(number)
             if manager.config.show_web_log:
-                signal.show_log_text(scrape_info_begin + LogBuffer.log().get() + scrape_info_after)
+                body = detail_head + LogBuffer.log().get()
+            elif fail_reason:
+                body = f"{detail_head}\n    失败原因: {fail_reason}"
             else:
-                fail_reason = LogBuffer.error().get()
-                if fail_reason:
-                    signal.show_log_text(
-                        scrape_info_begin + f"\n 🔴 [Failed] Reason: {fail_reason}" + scrape_info_after
-                    )
-                else:
-                    signal.show_log_text(scrape_info_begin + scrape_info_after)
+                body = detail_head
+            signal.show_log_text(f"{body}\n{detail_tail}", default_level=LEVEL_DEBUG)
+
+            # 完成/失败里程碑: 每个任务一行, 与「开始」呼应, 并发时靠这行看整体推进
+            if fail_reason:
+                signal.show_milestone(ICON_ERROR, STAGE_FAIL, f"{seconds(used_time)} · {brief(fail_reason)}")
+            else:
+                signal.show_milestone(ICON_SUCCESS, STAGE_DONE, seconds(used_time))
+
             remain_count = Flags.scrape_started - count
             if Flags.scrape_started == count_all:
-                signal.show_log_text(f" 🕷 剩余正在刮削的线程：{remain_count}")
+                signal.show_log_text(f" {ICON_INFO} 仍在刮削的线程: {remain_count}")
             signal.label_result.emit(f" 刮削中：{remain_count} 成功：{Flags.succ_count} 失败：{Flags.fail_count}")
             signal.show_scrape_info(f"🔎 已刮削 {count}/{count_all}")
         except Exception as e:
             self._check_stop(show_name)
             signal.show_traceback_log(traceback.format_exc())
-            signal.show_log_text(traceback.format_exc())
-            signal.show_log_text(str(e))
+            signal.show_log_text(f" {ICON_ERROR} 显示刮削结果失败: {brief(e)}")
 
         # 更新剩余任务
         try:
@@ -479,27 +539,30 @@ class Scraper:
                 Flags.remain_list.remove(file_path)
                 Flags.can_save_remain = True
             except Exception as e1:
-                signal.show_log_text(f"remove:  {file_path}\n {str(e1)}\n {traceback.format_exc()}")
+                signal.show_log_text(
+                    f" {ICON_ERROR} 从剩余任务移除失败: {file_path}\n {brief(e1)}\n {traceback.format_exc()}"
+                )
         except Exception as e:
             self._check_stop(show_name)
             signal.show_traceback_log(traceback.format_exc())
-            signal.show_log_text(traceback.format_exc())
-            signal.show_log_text(str(e))
+            signal.show_log_text(f" {ICON_ERROR} 更新剩余任务失败: {brief(e)}")
 
         # 处理间歇刮削
         try:
             if manager.config.main_mode != 4 and Switch.REST_SCRAPE in manager.config.switch_on:
-                time_note = f" 🏖 已累计刮削 {count}/{count_all}，已连续刮削 {count - Flags.rest_now_begin_count}/{manager.config.rest_count}..."
+                time_note = f" {ICON_TIME} 已累计刮削 {count}/{count_all}，本轮已连续 {count - Flags.rest_now_begin_count}/{manager.config.rest_count}"
                 signal.show_log_text(time_note)
                 if count - Flags.rest_now_begin_count >= manager.config.rest_count:
                     if Flags.scrape_starting > count:
-                        time_note = f" 🏖 当前还存在 {Flags.scrape_starting - count} 个已经在刮削的任务，等待这些任务结束将进入休息状态...\n"
+                        time_note = (
+                            f" {ICON_TIME} 还有 {Flags.scrape_starting - count} 个任务在跑，等它们结束再进入休息"
+                        )
                         signal.show_log_text(time_note)
                         await Flags.sleep_end.wait()  # 等待休眠结束
                     elif Flags.sleep_end.is_set() and count < count_all:
                         Flags.sleep_end.clear()  # 开始休眠
                         Flags.rest_next_begin_time = time.time()  # 下一轮倒计时开始时间
-                        time_note = f'\n ⏸ 休息 {Flags.rest_time_convert} 秒，将在 <font color="red">{get_real_time(Flags.rest_next_begin_time + Flags.rest_time_convert)}</font> 继续刮削剩余的 {count_all - count} 个任务...\n'
+                        time_note = f" {ICON_TIME} 休息 {Flags.rest_time_convert} 秒，{get_real_time(Flags.rest_next_begin_time + Flags.rest_time_convert)} 继续，剩余 {count_all - count} 个任务"
                         signal.show_log_text(time_note)
                         while (
                             Switch.REST_SCRAPE in manager.config.switch_on
@@ -516,10 +579,12 @@ class Scraper:
         except Exception as e:
             self._check_stop(show_name)
             signal.show_traceback_log(traceback.format_exc())
-            signal.show_log_text(traceback.format_exc())
-            signal.show_log_text(str(e))
+            signal.show_log_text(f" {ICON_ERROR} 处理间歇刮削失败: {brief(e)}")
 
         LogBuffer.clear_thread()
+        set_log_number("")
+        # 清掉任务上下文: 同一个 Task 若被复用, 下一条全局日志不该带上上一个任务的序号
+        set_task_progress(0, 0)
 
     async def _process_one_file(
         self, file_info: FileInfo, file_mode: FileMode
@@ -565,6 +630,8 @@ class Scraper:
         is_nfo_existed = False
         res = CrawlersResult.empty()  # todo 保证所有路径上均有 res 值
         file_classification = None
+        # 标记本次是否真的发起了刮削，用于判断剧照是否可以跨来源回退
+        crawled_now = False
         # 读取模式
         file_can_download = True
         if manager.config.main_mode == 4:
@@ -577,7 +644,7 @@ class Scraper:
                 if "has_nfo_update" not in read_mode:  # 不更新并返回
                     show_result(res, start_time)
                     show_movie_info(file_info, nfo_data)
-                    LogBuffer.log().write(f"\n 🙉 [Movie] {file_path}")
+                    LogBuffer.log().write(f"\n  影片 {file_path}")
                     await save_success_list(file_path, file_path)  # 保存成功列表
                     return nfo_data, info
 
@@ -623,10 +690,10 @@ class Scraper:
                 # 第一次遇到该番号，标记为“正在刮削”
                 Flags.json_get_set.add(movie_number)
                 Flags.json_get_status[movie_number] = None
-                LogBuffer.log().write(f"\n 🟡 [Same Number] 首次刮削，开始共享番号数据：{movie_number}")
+                LogBuffer.log().write(f"\n ⚠️ [Same Number] 首次刮削，开始共享番号数据：{movie_number}")
             else:
                 # 同番号任务等待首个任务完成；若首个任务失败，直接结束等待，避免线程卡死
-                LogBuffer.log().write(f"\n 🟡 [Same Number] 等待同番号任务完成：{movie_number}")
+                LogBuffer.log().write(f"\n ⚠️ [Same Number] 等待同番号任务完成：{movie_number}")
                 while Flags.json_get_status.get(movie_number) is None:
                     await asyncio.sleep(1)
                 if Flags.json_get_status.get(movie_number) is False:
@@ -683,6 +750,7 @@ class Scraper:
             res = await scraper.run(crawl_task, file_mode)
             if res is None:
                 return None, None
+            crawled_now = True
             # 处理 FileInfo 和 CrawlersResult 的共同字段, 即 number/mosaic/letters
             # todo 理想情况, crawl 后应该以 res 为准, 后续不应再访问 file_info 的相关字段
             # todo 注意, 实际上目前各 crawler 返回的 mosaic 和 number 字段并未被使用
@@ -693,18 +761,22 @@ class Scraper:
             file_info.mosaic = res.mosaic
 
         # 显示json_data结果或日志
+        LogBuffer.log().write("\n\n 🌐 抓取")
         show_result(res, start_time)
+        signal.show_milestone(ICON_SUCCESS, STAGE_CRAWL, seconds(get_used_time(start_time)))
 
         # 映射或翻译
         # 当不存在已刮削数据，或者读取模式允许更新nfo时才进行映射翻译
         if not pre_data and update_nfo:
+            LogBuffer.log().write("\n\n 🈶 翻译")
             deal_some_field(res)  # 处理字段
             replace_special_word(res)  # 替换特殊字符
             await translate_title_outline(res, file_info.cd_part, movie_number)  # 翻译json_data（标题/介绍）
             deal_some_field(res)  # 再处理一遍字段，翻译后可能出现要去除的内容
             await translate_actor(res)  # 映射输出演员名/信息
-            translate_info(res, file_info.has_sub)  # 映射输出标签等信息
+            translate_info(res, file_info.has_sub, file_info.destroyed)  # 映射输出标签等信息
             replace_word(res)
+            signal.show_milestone(ICON_SUCCESS, STAGE_TRANSLATE)
 
         # 更新视频分辨率
         definition, codec = await get_video_size(file_path, file_info.number)
@@ -712,6 +784,7 @@ class Scraper:
         add_definition_tag(res, definition, codec)
 
         # 显示json_data内容
+        LogBuffer.log().write("\n\n 📋 字段值")
         show_movie_info(file_info, res)
 
         # 生成输出文件夹和输出文件的路径
@@ -818,6 +891,7 @@ class Scraper:
 
         # 如果 final_pic_path 没处理过，这时才需要下载和加水印
         if pic_final_catched and file_can_download:
+            LogBuffer.log().write("\n\n 🖼 图片")
             # 下载thumb
             if not await thumb_download(
                 res, other, file_info.cd_part, folder_new_path, thumb_final_path, media_context
@@ -836,14 +910,38 @@ class Scraper:
             # 清理冗余图片
             await pic_some_deal(res.number, thumb_final_path, fanart_final_path)
 
+            # 低分辨率图片超分: 必须放在加水印之前, 否则水印图标会被一起放大变糊
+            # fanart 恒为 thumb 的副本, 不在超分目标里, 避免同一张图被处理两次
+            await upscale_images(
+                [
+                    (other.poster_path, UpscaleTarget.POSTER),
+                    (other.thumb_path, UpscaleTarget.THUMB),
+                ],
+                LogBuffer.log().write,
+            )
+
             # 加水印
             await add_mark(other, file_info, res.mosaic)
 
             # 下载剧照和剧照副本
             if single_folder_catched:
-                await extrafanart_download(res.extrafanart, res.extrafanart_from, folder_new_path)
+                fallback_groups = None
+                # 只有本次确实按字段优先刮削时才允许跨来源回退，避免速度优先/指定网站模式跨站取图
+                if crawled_now and manager.config.scrape_like == "info":
+                    fallback_groups = self._extrafanart_fallback_groups(file_info, file_classification, res)
+                await extrafanart_download(
+                    res.extrafanart,
+                    res.extrafanart_from,
+                    folder_new_path,
+                    candidate_groups=res.extrafanart_list,
+                    fallback_groups=fallback_groups,
+                )
                 await extrafanart_copy2(folder_new_path)
                 await extrafanart_extras_copy(folder_new_path)
+
+        # 图片阶段结束: 放在 trailer 之前, 让用户能区分「图下完了」和「视频处理中」
+        if pic_final_catched and file_can_download:
+            signal.show_milestone(ICON_SUCCESS, STAGE_IMAGE)
 
         if file_can_download:
             # trailer 有带文件名、不带文件名两种命名方式，不能依赖图片处理权。
@@ -852,9 +950,13 @@ class Scraper:
                 await copy_trailer_to_theme_videos(folder_new_path, naming_rule)
 
         # 生成nfo文件
+        LogBuffer.log().write("\n\n 📄 NFO")
         await write_nfo(file_info, res, nfo_new_path, folder_new_path, update_nfo)
+        if update_nfo:
+            signal.show_milestone(ICON_SUCCESS, STAGE_NFO)
 
         # 移动字幕、种子、bif、trailer、其他文件
+        LogBuffer.log().write("\n\n 📦 整理")
         if file_info.has_sub:
             await move_sub(folder_old_path, folder_new_path, file_name, sub_list, naming_rule)
         await move_torrent(folder_old_path, folder_new_path, file_name, movie_number, naming_rule)
@@ -865,6 +967,7 @@ class Scraper:
         # 移动文件
         if not await move_movie(other, file_info, file_path, file_new_path):
             return None, None
+        signal.show_milestone(ICON_SUCCESS, STAGE_MOVE)
         await save_success_list(file_path, file_new_path)  # 保存成功列表
 
         # 创建软链接及复制文件
@@ -889,11 +992,30 @@ class Scraper:
 
         return res, other
 
+    def _extrafanart_fallback_groups(
+        self,
+        file_info: FileInfo,
+        classification: ScrapeClassification | None,
+        res: CrawlersResult,
+    ) -> AsyncIterator[tuple[str, list[str]]] | None:
+        """
+        构造剧照回退来源生成器：只补爬已设置但本次尚未请求过的站点。
+
+        生成器在被迭代时才发起请求，因此剧照下载成功时不会产生任何额外请求。
+        """
+        if classification is None:
+            return None
+        consulted_sources = {source for source, _ in res.extrafanart_list}
+        if res.extrafanart_from:
+            consulted_sources.add(res.extrafanart_from)
+        scraper = FileScraper(manager.config, self.crawler_provider)
+        return scraper.iter_extra_fanart_candidates(file_info.crawl_task(), classification, consulted_sources)
+
     def _check_stop(self, show_name: str) -> None:
         if signal.stop or Flags.stop_requested:
             Flags.now_kill += 1
             signal.show_log_text(
-                f" 🕷 {get_current_time()} 已停止刮削：{Flags.now_kill}/{Flags.total_kills} {show_name}"
+                f" {ICON_INFO} {get_current_time()} 已停止刮削: {Flags.now_kill}/{Flags.total_kills} {show_name}"
             )
             signal.set_label_file_path.emit(
                 f"⛔️ 正在停止刮削...\n   正在停止已在运行的任务线程（{Flags.now_kill}/{Flags.total_kills}）..."
@@ -922,7 +1044,6 @@ def start_new_scrape(file_mode: FileMode, movie_list: list[Path] | None = None) 
         executor.submit(scraper.run(file_mode, movie_list))
     except Exception:
         signal.show_traceback_log(traceback.format_exc())
-        signal.show_log_text(traceback.format_exc())
 
 
 def get_remain_list() -> bool:
@@ -945,12 +1066,12 @@ def get_remain_list() -> bool:
     box.setDefaultButton(QMessageBox.StandardButton.No)
     reply = box.exec()
     if reply == QMessageBox.StandardButton.Yes:
-        signal.show_log_text("🍯 🍯 🍯 NOTE: 用户选择继续刮削剩余任务。")
+        signal.show_log_text(f"{ICON_NOTE} 用户选择继续刮削剩余任务")
     elif reply == QMessageBox.StandardButton.No:
-        signal.show_log_text("🍯 🍯 🍯 NOTE: 用户选择从头刮削。")
+        signal.show_log_text(f"{ICON_NOTE} 用户选择从头刮削")
         return False  # 从头刮削
     else:
-        signal.show_log_text("🍯 🍯 🍯 NOTE: 已取消本次刮削启动。")
+        signal.show_log_text(f"{ICON_NOTE} 已取消本次刮削启动")
         return True  # 不刮削（包括点取消、ESC、右上角关闭）
 
     movie_paths = parse_media_paths()
@@ -971,7 +1092,7 @@ def get_remain_list() -> bool:
         reply = box.exec()
         if reply == QMessageBox.StandardButton.No:
             return True
-    signal.show_log_text(f"🍯 🍯 🍯 NOTE: 继续刮削未完成任务！！！ 剩余未刮削文件数量（{len(Flags.remain_list)})")
+    signal.show_log_text(f"{ICON_NOTE} 继续刮削未完成任务，剩余 {len(Flags.remain_list)} 个文件")
     start_new_scrape(FileMode.Default, Flags.remain_list)
     return True
 
@@ -1014,9 +1135,9 @@ async def move_sub(
         if await aiofiles.os.path.exists(sub_old_path) and not await aiofiles.os.path.exists(sub_new_path):
             if copy_flag:
                 if not await copy_file_async(sub_old_path, sub_new_path):
-                    LogBuffer.log().write("\n 🔴 Sub copy failed!")
+                    LogBuffer.log().write("\n ❌ 字幕复制失败")
                     return
             elif not await move_file_async(sub_old_path, sub_new_path):
-                LogBuffer.log().write("\n 🔴 Sub move failed!")
+                LogBuffer.log().write("\n ❌ 字幕移动失败")
                 return
-        LogBuffer.log().write("\n 🍀 Sub done!")
+        LogBuffer.log().write("\n ✅ 字幕已处理")

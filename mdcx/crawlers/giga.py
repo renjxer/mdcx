@@ -6,6 +6,7 @@ from lxml import etree
 from parsel import Selector
 
 from ..config.models import Website
+from ..models.types import CrawlerResult
 from .base import BaseCrawler, Context, CralwerException, CrawlerData
 
 
@@ -127,15 +128,31 @@ class GigaCrawler(BaseCrawler):
     async def _generate_search_url(self, ctx: Context) -> list[str] | str | None:
         return f"{self.base_url}/search/?keyword={ctx.input.number}"
 
+    async def _get_with_cookie(self, url: str) -> tuple[str | None, str]:
+        """
+        请求页面并处理站点的 cookie 门禁.
+
+        站点首次访问会返回年龄确认页(内含 /cookie_set.php), 需要先访问该地址写入 cookie 再重试;
+        搜索页与详情页都可能遇到, 因此统一在此处理, 避免「指定网址」直刮详情页时拿不到数据.
+        """
+        html, error = await self.async_client.get_text(url)
+        if html is None:
+            return None, error
+        if "/cookie_set.php" in html:
+            # 该地址返回 302 并下发 cookie, 不需要跟随跳转
+            await self.async_client.request("GET", f"{self.base_url}/cookie_set.php", allow_redirects=False)
+            html, error = await self.async_client.get_text(url)
+        return html, error
+
+    @override
+    async def _fetch(self, ctx: Context, url: str, use_browser: bool | None) -> tuple[str | None, str]:
+        if use_browser is True:
+            return None, "当前版本已移除浏览器请求模式"
+        return await self._get_with_cookie(url)
+
     @override
     async def _fetch_search(self, ctx: Context, url: str, use_browser: bool | None = False) -> tuple[str | None, str]:
-        html_search, error = await self.async_client.get_text(url)
-        if html_search is None:
-            return None, error
-        if "/cookie_set.php" in html_search:
-            await self.async_client.request("GET", f"{self.base_url}/cookie_set.php", allow_redirects=False)
-            html_search, error = await self.async_client.get_text(url)
-        return html_search, error
+        return await self._fetch(ctx, url, use_browser)
 
     @override
     async def _parse_search_page(self, ctx: Context, html: Selector, search_url: str) -> list[str] | str | None:
@@ -186,3 +203,20 @@ class GigaCrawler(BaseCrawler):
             mosaic="有码",
             external_id=detail_url,
         )
+
+    @override
+    async def post_process(self, ctx: Context, res: CrawlerResult) -> CrawlerResult:
+        """
+        封面大图兜底.
+
+        站点部分作品只提供 pac_s 小图, 由小图推导出的 pac_l 大图会返回 404;
+        直接使用会导致缩略图下载失败(整条任务被标记失败), 因此探活后回退到小图.
+        """
+        cover = str(res.thumb or "").strip()
+        if cover and cover != res.poster:
+            response, error = await self.async_client.request("HEAD", cover)
+            content_type = str(response.headers.get("Content-Type", "")).lower() if response is not None else ""
+            if response is None or response.status_code != 200 or not content_type.startswith("image/"):
+                ctx.debug(f"封面大图不可用, 回退小图: {cover} ({error or response.status_code})")
+                res.thumb = res.poster or ""
+        return res

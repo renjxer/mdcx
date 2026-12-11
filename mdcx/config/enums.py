@@ -65,6 +65,8 @@ class TagInclude(Enum):
     PUBLISHER = "publisher"
     CNWORD = "cnword"
     MOSAIC = "mosaic"
+    # LTX 是无码破解的一种实现方式, 该选项用于在马赛克标签之外额外标注破解来源
+    LTX_CRACK = "ltx_crack"
     DEFINITION = "definition"
 
     @classmethod
@@ -77,6 +79,7 @@ class TagInclude(Enum):
             "Publisher",
             "Cnword",
             "Mosaic",
+            "LtxCrack",
             "Definition",
         ]
 
@@ -379,6 +382,7 @@ class EmbyAction(Enum):
     ACTOR_INFO_MISS = "actor_info_miss"
     ACTOR_PHOTO_NET = "actor_photo_net"
     ACTOR_PHOTO_LOCAL = "actor_photo_local"
+    ACTOR_PHOTO_LOCAL_NET = "actor_photo_local_net"
     ACTOR_PHOTO_ALL = "actor_photo_all"
     ACTOR_PHOTO_MISS = "actor_photo_miss"
     ACTOR_INFO_TRANSLATE = "actor_info_translate"
@@ -388,6 +392,8 @@ class EmbyAction(Enum):
     GRAPHIS_NEW = "graphis_new"
     ACTOR_PHOTO_AUTO = "actor_photo_auto"
     ACTOR_REPLACE = "actor_replace"
+    ACTOR_PHOTO_AI_FIX = "actor_photo_ai_fix"
+    ACTOR_PHOTO_CDN = "actor_photo_cdn"
 
     @classmethod
     def names(cls):
@@ -399,6 +405,7 @@ class EmbyAction(Enum):
             "Actor Info Miss",
             "Actor Photo Net",
             "Actor Photo Local",
+            "Actor Photo Local Net",
             "Actor Photo All",
             "Actor Photo Miss",
             "Actor Info Translate",
@@ -408,6 +415,8 @@ class EmbyAction(Enum):
             "Graphis New",
             "Actor Photo Auto",
             "Actor Replace",
+            "Actor Photo AI Fix",
+            "Actor Photo CDN",
         ]
 
 
@@ -422,6 +431,21 @@ class MarkType(Enum):
     @classmethod
     def names(cls):
         return ["字幕", "有码", "破解", "流出", "无码", "高清"]
+
+
+class UpscaleTarget(Enum):
+    """超分作用的图片类型。thumb 与 poster 高度可能相同，只能按类型区分而不是按尺寸。
+
+    不含 fanart: 背景图恒为缩略图的副本（core/web.py 的 fanart_download 直接复制 thumb），
+    单独列出只会让同一张图被处理两次，没有独立意义。
+    """
+
+    POSTER = "poster"
+    THUMB = "thumb"
+
+    @classmethod
+    def names(cls):
+        return ["封面图", "缩略图"]
 
 
 class Switch(Enum):
@@ -485,11 +509,14 @@ class SuffixSort(Enum):
 
 class Website(Enum):
     AVBASE = "avbase"
+    AVFAN = "avfan"
     AIRAV = "airav"
     AIRAV_CC = "airav_cc"
     AVSEX = "avsex"
     AVSOX = "avsox"
     CABLEAV = "cableav"
+    CARIBBEANCOM = "caribbeancom"
+    CARIBBEANCOMPR = "caribbeancompr"
     CNMDB = "cnmdb"
     DMM = "dmm"
     FALENO = "faleno"
@@ -502,15 +529,19 @@ class Website(Enum):
     GETCHU = "getchu"
     GIGA = "giga"
     HDOUBAN = "hdouban"
+    HEYZO = "heyzo"
     HSCANGKU = "hscangku"
     IQQTV = "iqqtv"
     JAV321 = "jav321"
+    JAVARCHIVE = "javarchive"
     JAVBUS = "javbus"
     JAVDAY = "javday"
     JAVDB = "javdb"
     JAVDBAPI = "javdbapi"
     JAVLIBRARY = "javlibrary"
+    JAVRATE = "javrate"
     KIN8 = "kin8"
+    LIBREDMM = "libredmm"
     LOVE6 = "love6"
     LULUBAR = "lulubar"
     MADOUQU = "madouqu"

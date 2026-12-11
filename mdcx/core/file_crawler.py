@@ -1,4 +1,5 @@
 import re
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import date
 from itertools import chain
@@ -11,6 +12,7 @@ from ..manual import ManualConfig
 from ..models.enums import FileMode
 from ..models.flags import Flags
 from ..models.log_buffer import LogBuffer
+from ..models.log_style import FieldTrace, render_field_sources, summarize_value
 from ..models.types import CrawlerInput, CrawlerResponse, CrawlerResult, CrawlersResult, CrawlTask
 from ..number import is_uncensored
 from ..utils.dataclass import update
@@ -68,6 +70,10 @@ class ScrapeClassification:
     sites: list[Website] | set[Website] | None = None
     website: Website | None = None
     mosaic: str = ""
+    # 指定站点抓取失败后可以回退的通用站点列表。
+    # 仅用于「专属站只覆盖部分番号」的场景(如 mywife 官网只保留在架作品),
+    # 其它指定站点保持原行为, 避免无谓的多站请求。
+    fallback_sites: list[Website] | set[Website] | None = None
 
 
 def classify_scrape_task(task_input: CrawlTask, config: "Config", use_fixed_type: bool = True) -> ScrapeClassification:
@@ -105,7 +111,11 @@ def classify_scrape_task(task_input: CrawlTask, config: "Config", use_fixed_type
         return ScrapeClassification(FixedScrapingType.AUTO, "auto", website=Website.GETCHU_DMM)
 
     if "mywife" in file_path_str:
-        return ScrapeClassification(FixedScrapingType.YOUMA, "auto", website=Website.MYWIFE)
+        # 舞ワイフ官网只保留在架作品, 且详情页按站内作品主键索引, 老番号必然拿不到数据;
+        # 失败后回退到有码通用站点( javdb 等 ), 否则整条任务直接判失败
+        return ScrapeClassification(
+            FixedScrapingType.YOUMA, "auto", website=Website.MYWIFE, fallback_sites=config.website_youma
+        )
 
     if "FC2" in file_number.upper():
         file_number_1 = re.search(r"\d{5,}", file_number)
@@ -256,6 +266,78 @@ class FileScraper:
             return data
         return all_res.get((site, Language.UNDEFINED))
 
+    def _collect_extrafanart_candidates(
+        self,
+        all_res: dict[tuple[Website, Language], CrawlerResult],
+        failed: set[tuple[Website, Language]],
+        sites: list[Website],
+        language: Language,
+        primary_source: str,
+    ) -> list[tuple[str, list[str]]]:
+        """
+        按剧照优先级收集已请求站点的剧照，作为下载失败时的回退候选。
+
+        只读取本次刮削已有的结果，不额外发起请求。主来源之前的站点在字段聚合时必然已请求过，
+        之后的站点只有命中缓存或请求失败时才视为“已请求”，其余留待下载阶段按需补爬。
+        """
+        candidates: list[tuple[str, list[str]]] = []
+        primary_index = next((index for index, site in enumerate(sites) if site.value == primary_source), len(sites))
+        for index, site in enumerate(sites):
+            key = (site, language) if site in MULTI_LANGUAGE_WEBSITES else (site, Language.UNDEFINED)
+            data = self._get_cached_site_result(all_res, site, language)
+            if index >= primary_index and data is None and key not in failed:
+                continue
+            candidates.append((site.value, list(data.extrafanart) if data and data.extrafanart else []))
+        return candidates
+
+    async def iter_extra_fanart_candidates(
+        self,
+        task_input: CrawlTask,
+        classification: ScrapeClassification,
+        consulted_sources: set[str],
+    ) -> AsyncIterator[tuple[str, list[str]]]:
+        """
+        剧照整批下载失败时，按剧照优先级继续爬取尚未请求过的已设置站点。
+
+        该生成器只在被迭代时才会发起请求，不设数量上限，是否停止由调用方决定。
+        """
+        extrafanart_field_config = self.config.get_field_config(CrawlerResultFields.EXTRAFANART)
+        if hasattr(self.config, "get_type_field_config"):
+            priority_sites = self.config.get_type_field_config(
+                classification.scraping_type, CrawlerResultFields.EXTRAFANART
+            ).site_prority
+        else:
+            priority_sites = extrafanart_field_config.site_prority
+        type_site_set = set(classification.sites or [])
+        field_language = extrafanart_field_config.language
+
+        # 回退时只能按番号重新搜索：若沿用指定详情页 URL，会把上一个网站的页面交给其它网站解析
+        task_input.appoint_url = ""
+
+        for site in priority_sites:
+            if type_site_set and site not in type_site_set:
+                continue
+            if site.value in consulted_sources:
+                continue
+            if Flags.stop_requested:
+                return
+
+            # 多语言站点未指定语言时使用日语，与 _call_crawlers 的取值规则保持一致
+            language = field_language
+            if site in MULTI_LANGUAGE_WEBSITES and language == Language.UNDEFINED:
+                language = Language.JP
+            task_input.language = language
+            task_input.org_language = language
+
+            try:
+                web_data = await self._call_crawler(task_input, site)
+            except Exception as e:
+                LogBuffer.log().write(f"\n ℹ️ Extra背景图 回退来源不可用: {site.value} ({e})")
+                continue
+            if web_data.data is None or not web_data.data.extrafanart:
+                continue
+            yield site.value, list(web_data.data.extrafanart)
+
     async def _call_crawler(
         self, task_input: CrawlerInput, website: Website, timeout: float | None = 30
     ) -> CrawlerResponse:
@@ -304,6 +386,9 @@ class FileScraper:
         failed: set[tuple[Website, Language]] = set()  # 记录失败的网站
         reduced = CrawlersResult.empty()
         req_info: list[str] = []  # 请求信息列表
+        # 字段来源改成结构化收集, 循环结束后统一渲染:
+        # 历史上每个字段都重复打印优先级设置与分隔线, 19 个字段就是 19 遍噪音
+        field_traces: list[FieldTrace] = []
         try_all_images = bool(
             getattr(self.config, "scrape_like", "") == "info"
             and getattr(self.config, "field_priority_try_all_images", False)
@@ -321,10 +406,8 @@ class FileScraper:
             f_sites = [s for s in type_field_config.site_prority if s in type_site_set]
             f_lang = f_config.language
 
-            reduced.field_log += (
-                f"\n\n    📌 {field} \n    ====================================\n"
-                f"    🌐 优先级设置: {' -> '.join(s.value for s in f_sites)}"
-            )
+            trace = FieldTrace(field=field.value)
+            field_traces.append(trace)
 
             # 按优先级依次尝试获取字段值
             for site in f_sites:
@@ -339,8 +422,7 @@ class FileScraper:
                 if key in all_res:
                     site_data = all_res[key]
                 elif key in failed:
-                    # 不再请求已失败的网站
-                    reduced.field_log += f"\n    🔴 {site:<15} (已失败, 跳过)"
+                    # 不再请求已失败的网站; 失败本身已由 site_log 汇总, 这里不重复记
                     continue
                 else:
                     # 如果网站数据尚未请求，则进行请求
@@ -352,7 +434,8 @@ class FileScraper:
                             task_input.language = Language.JP
                             task_input.org_language = Language.JP
                         web_data = await self._call_crawler(task_input, site)
-                        req_info.append(f"{sprint_source(*key)} ({web_data.debug_info.execution_time:.2f}s)")
+                        elapsed = web_data.debug_info.execution_time
+                        req_info.append(f"{site.value} {elapsed:.2f}s ✅")
                         if web_data.data is None:
                             if e := web_data.debug_info.error:
                                 raise e
@@ -364,32 +447,32 @@ class FileScraper:
                         if site in MULTI_LANGUAGE_WEBSITES and (site, Language.UNDEFINED) not in all_res:
                             all_res[(site, Language.UNDEFINED)] = web_data.data
                     except TimeoutError:
-                        reduced.field_log += f"\n    🔴 {site:<15} (请求超时)"
+                        req_info.append(f"{site.value} 超时 ❌")
                         failed.add(key)
                         continue
                     except Exception as e:
-                        reduced.field_log += f"\n    🔴 {site:<15} (失败: {str(e)})"
+                        req_info.append(f"{site.value} 失败 ❌")
                         failed.add(key)
                         continue
 
                 # 检查字段数据
                 field_value = getattr(site_data, field.value, None)
                 if not field_value:
-                    reduced.field_log += f"\n    🔴 {site:<15} (未找到)"
+                    # 站点没有这个字段属于常态, 只影响「未获取」的判定, 不进舍弃列表
                     continue
                 if field == CrawlerResultFields.RUNTIME and self._is_invalid_runtime(field_value):
-                    reduced.field_log += f"\n    🟡 {site:<15} (runtime=0, 舍弃)"
+                    trace.drops.append((site.value, f"时长无效（{field_value}）"))
                     continue
                 if field == CrawlerResultFields.RELEASE:
                     normalized_release = self._normalize_release(field_value)
                     if not normalized_release:
-                        reduced.field_log += f"\n    🟡 {site:<15} (release无效, 舍弃: {field_value})"
+                        trace.drops.append((site.value, f"日期无效（{field_value}）"))
                         continue
                     field_value = normalized_release
                 if field == CrawlerResultFields.YEAR:
                     normalized_year = self._normalize_year(field_value)
                     if not normalized_year:
-                        reduced.field_log += f"\n    🟡 {site:<15} (year无效, 舍弃: {field_value})"
+                        trace.drops.append((site.value, f"年份无效（{field_value}）"))
                         continue
                     field_value = normalized_year
 
@@ -410,14 +493,14 @@ class FileScraper:
                 # 保存数据
                 if is_primary_field_value:
                     setattr(reduced, field.value, field_value)
-                    reduced.field_log += f"\n    🟢 {site}\n     ↳{getattr(reduced, field.value)}"
+                    trace.winner = site.value
+                    trace.summary = summarize_value(field.value, field_value)
                 elif try_all_images and field in image_fields:
-                    reduced.field_log += f"\n    🟢 {site} (候选)\n     ↳{field_value}"
+                    trace.candidates.append((site.value, summarize_value(field.value, field_value)))
                 # 找到有效数据，跳出循环继续处理下一个字段
                 if not (try_all_images and field in image_fields):
                     break
-            else:  # 所有来源都无此字段
-                reduced.field_log += "\n    🔴 所有来源均无数据"
+            # 没有 break 说明所有来源都没有该字段: winner 为空即代表此语义, 无需额外记录
 
         # 所有来源均失败
         if len(all_res) == 0:
@@ -444,6 +527,23 @@ class FileScraper:
             # 记录海报候选时严格遵循当前类型的海报优先级，避免其它字段请求过的站点混入候选。
             if data and data.poster:
                 reduced.poster_list.append((data.source, data.poster, data.image_download))
+
+        # 记录剧照候选，供剧照整批下载失败时按优先级回退；这里只读缓存，不新增请求
+        extrafanart_field_config = self.config.get_field_config(CrawlerResultFields.EXTRAFANART)
+        if use_type_field_config and hasattr(self.config, "get_type_field_config"):
+            extrafanart_priority_config = self.config.get_type_field_config(
+                classification.scraping_type, CrawlerResultFields.EXTRAFANART
+            )
+        else:
+            extrafanart_priority_config = extrafanart_field_config
+        extrafanart_sites = [site for site in extrafanart_priority_config.site_prority if site in type_site_set]
+        reduced.extrafanart_list = self._collect_extrafanart_candidates(
+            all_res,
+            failed,
+            extrafanart_sites,
+            extrafanart_field_config.language,
+            reduced.extrafanart_from,
+        )
 
         for data in all_res.values():
             # 记录所有来源的 actor 用于 Amazon 搜图
@@ -478,7 +578,11 @@ class FileScraper:
         # 对 actors 的所有后处理都需要同样地应用到 all_actors
         reduced.all_actors = list(dict.fromkeys(chain(reduced.all_actors, reduced.actors)))
 
-        reduced.site_log = f"\n 🌐 [website] {'-> '.join(req_info)}"
+        reduced.site_log = f"\n 🌐 站点: {' → '.join(req_info)}" if req_info else ""
+
+        # 字段来源在这里一次性渲染: 字段 → 站点 的对照表 + 站点耗时 + 被舍弃的候选。
+        # 主表只回答「哪个字段来自哪」, 细节留给「舍弃的候选」段。
+        reduced.field_log = render_field_sources(field_traces)
 
         return reduced
 
@@ -513,11 +617,36 @@ class FileScraper:
             # external_id
             res.external_ids[website] = web_data_json.external_id
 
-            res.site_log = f"\n 🌐 [website] {sprint_source(website, title_language)} ({execution_time:.2f}s)"
+            res.site_log = f"\n 🌐 站点: {sprint_source(website, title_language)} ({execution_time:.2f}s)"
 
         res.actor_amazon = web_data_json.actors
         res.all_actors = list(dict.fromkeys(chain(res.all_actors, web_data_json.actors)))
         return res
+
+    async def _use_site_number(self, res: CrawlersResult) -> bool:
+        """是否用爬虫返回的番号覆盖文件名识别出的番号.
+
+        欧美内容没有固定番号体系, 文件名通常是「系列.日期.标题」这类自由拼写, 番号识别
+        常常退化为整个文件名; 此时站点用「系列.日期」生成的编号才是可用于命名的标识,
+        否则命名模板 `{{ number }}` 渲染出的仍是原文件名, 表现为「刮削成功但名称没变」.
+        """
+        if not res.number:
+            return False
+        site_name = res.field_sources.get(CrawlerResultFields.NUMBER, "")
+        if not site_name:
+            return False
+        try:
+            website = Website(site_name)
+        except ValueError:
+            return False
+        try:
+            crawler = await self.crawler_provider.get(website)
+        except Exception:
+            # 取不到爬虫实例时保守退回原番号, 不能因为判断开关本身让刮削失败
+            return False
+        # 用 getattr 兜底: 测试替身或第三方爬虫不一定继承当前基类
+        prefer = getattr(crawler, "prefer_site_number", None)
+        return bool(prefer()) if callable(prefer) else False
 
     async def _call_specific_crawler(self, task_input: CrawlerInput, website: Website) -> CrawlersResult | None:
         file_number = task_input.number
@@ -540,6 +669,27 @@ class FileScraper:
         if short_number:
             res.number = file_number
 
+        return res
+
+    async def _call_fallback_crawlers(
+        self, task_input: CrawlerInput, classification: ScrapeClassification
+    ) -> CrawlersResult | None:
+        """指定站点无结果时, 按同一番号回退到通用站点列表重试."""
+        sites = [site for site in (classification.fallback_sites or []) if site != classification.website]
+        if not sites:
+            return None
+        # 回退必须按番号重新搜索: 指定站点的详情页 URL 不能交给其它站点解析
+        if task_input.appoint_url:
+            task_input.appoint_url = ""
+        LogBuffer.log().write(f"ℹ️ {classification.website.value} 无结果，回退通用站点重新搜索")
+        fallback = ScrapeClassification(classification.scraping_type, "fallback", sites=sites)
+        if self.config.scrape_like == "speed":
+            res = await self._call_speed_crawlers(task_input, fallback)
+        else:
+            res = await self._call_crawlers(task_input, fallback)
+        if res is not None:
+            # 回退成功: 指定站点的失败已被消化, 留在错误缓冲里会冒充本次刮削的失败原因
+            LogBuffer.error().clear()
         return res
 
     async def _call_speed_crawlers(
@@ -598,6 +748,8 @@ class FileScraper:
                 mosaic = classification.mosaic
             if classification.website:
                 res = await self._call_specific_crawler(task_input, classification.website)
+                if res is None:
+                    res = await self._call_fallback_crawlers(task_input, classification)
             elif self.config.scrape_like == "speed":
                 res = await self._call_speed_crawlers(task_input, classification)
             else:
@@ -612,9 +764,14 @@ class FileScraper:
         if res is None:
             return None
 
-        number = file_number  # res.number 实际上并未设置, 此处取 file_number
+        # 番号默认沿用文件名识别的结果: 日系番号在文件名里就是权威值, 站点返回的规范化
+        # 结果容易在大小写、分隔符上与已有文件库不一致; 只有声明 prefer_site_number 的
+        # 站点(目前是欧美站)才用站点番号覆盖, 否则站点番号会被丢弃, 命名模板渲染出原文件名
+        number = file_number
         if appoint_number:
             number = appoint_number
+        elif await self._use_site_number(res):
+            number = res.number
         res.number = number  # 此处设置
         apply_scrape_classification(res, classification)
 

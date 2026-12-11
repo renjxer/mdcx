@@ -25,7 +25,6 @@ class Resources:
             try:
                 self._resources_base = Path(sys._MEIPASS) / "resources"  # type: ignore
             except Exception:
-                signal.show_traceback_log(self._resources_base)
                 signal.show_traceback_log(traceback.format_exc())
         self._userdata_base = manager.data_folder / "userdata"
         self._userdata_base.mkdir(parents=True, exist_ok=True)  # 确保用户数据目录存在
@@ -62,6 +61,7 @@ class Resources:
         self.mark_sub = self.r("Img/sub.png")
         self.mark_youma = self.r("Img/youma.png")
         self.mark_umr = self.r("Img/umr.png")
+        self.mark_ltx = self.r("Img/ltx.png")
         self.mark_leak = self.r("Img/leak.png")
         self.mark_wuma = self.r("Img/wuma.png")
         self.icon_4k_path = self.u("watermark/4k.png")
@@ -69,11 +69,13 @@ class Resources:
         self.icon_sub_path = self.u("watermark/sub.png")
         self.icon_youma_path = self.u("watermark/youma.png")
         self.icon_umr_path = self.u("watermark/umr.png")
+        self.icon_ltx_path = self.u("watermark/ltx.png")
         self.icon_leak_path = self.u("watermark/leak.png")
         self.icon_wuma_path = self.u("watermark/wuma.png")
 
         self.actor_mapping_data = None  # 演员映射表数据
         self.info_mapping_data = None  # 信息映射表数据
+        self._actor_lookup: dict[str, object] | None = None  # 归一化演员名 -> 映射表节点
 
         self._get_or_generate_local_data()
         self._get_mark_icon()
@@ -101,17 +103,10 @@ class Resources:
         }
 
         # 查询映射表
-        xml_actor = self.actor_mapping_data
-        if xml_actor is not None and len(xml_actor):
-            actor_name = f",{actor.upper()},"
-            for each in ManualConfig.FULL_HALF_CHAR:
-                actor_name = actor_name.replace(each[0], each[1])
-            actor_ob = xml_actor.xpath(
-                '//a[contains(translate(@keyword, "abcdefghijklmnopqrstuvwxyzａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ・", "ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZ·"), $name)]',
-                name=actor_name,
-            )
-            if actor_ob:
-                actor_ob = actor_ob[0]
+        lookup = self._actor_lookup
+        if lookup:
+            actor_ob = lookup.get(self._normalize_actor_name(actor))
+            if actor_ob is not None:
                 actor_data["zh_cn"] = actor_ob.get("zh_cn")
                 actor_data["zh_tw"] = actor_ob.get("zh_tw")
                 actor_data["jp"] = actor_ob.get("jp")
@@ -191,8 +186,37 @@ class Resources:
                 f" {actor_map_local_path} 读取失败！请检查该文件是否存在问题！如需重置请删除该文件！错误信息：\n{str(e)}"
             )
             signal.show_traceback_log(traceback.format_exc())
-            signal.show_log_text(traceback.format_exc())
             self.actor_mapping_data = None
+            self._actor_lookup = None
+        else:
+            self._build_actor_lookup()
+
+    @staticmethod
+    def _normalize_actor_name(name: str) -> str:
+        """与映射表 keyword 属性保持一致的归一化: 大写 + 全角转半角(含 ・->·)."""
+        key = str(name).upper()
+        for full, half in ManualConfig.FULL_HALF_CHAR:
+            key = key.replace(full, half)
+        return key
+
+    def _build_actor_lookup(self) -> None:
+        """把演员映射表预建成「归一化名字 -> 节点」字典。
+
+        历史上的查询走 XPath contains(translate(...)), 每次都要扫全表
+        (9606 条 / 1.4MB XML, 实测单次约 22 毫秒)。补全演员头像时每个演员都会查一次,
+        几千个演员累计能烧掉一分钟以上的纯 CPU; 预建索引后单次查询降到微秒级。
+        """
+        lookup: dict[str, object] = {}
+        xml_actor = self.actor_mapping_data
+        if xml_actor is not None:
+            for node in xml_actor.iter("a"):
+                keyword = node.get("keyword") or ""
+                for token in keyword.split(","):
+                    token = token.strip()
+                    if token:
+                        # 同一个名字可能挂在多个条目下, 保持文档顺序取第一个
+                        lookup.setdefault(self._normalize_actor_name(token), node)
+        self._actor_lookup = lookup or None
 
     def _get_mark_icon(self):
         mark_folder = self.u("watermark")
@@ -208,6 +232,8 @@ class Resources:
             copy_file_sync(self.mark_youma, self.icon_youma_path)
         if not os.path.isfile(self.icon_umr_path):
             copy_file_sync(self.mark_umr, self.icon_umr_path)
+        if not os.path.isfile(self.icon_ltx_path):
+            copy_file_sync(self.mark_ltx, self.icon_ltx_path)
         if not os.path.isfile(self.icon_leak_path):
             copy_file_sync(self.mark_leak, self.icon_leak_path)
         if not os.path.isfile(self.icon_wuma_path):

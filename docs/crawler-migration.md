@@ -153,6 +153,10 @@ uv run pytest tests/crawlers
 - `javlibrary`
 - `official`
 - `theporndb`
+- `javrate`
+- `avfan`
+- `javarchive`
+- `libredmm`
 
 ## 已下线站点
 

@@ -23,6 +23,7 @@ from mdcx.config.enums import (
     Switch,
     TagInclude,
     Translator,
+    UpscaleTarget,
     Website,
 )
 from mdcx.config.extend import get_movie_path_setting
@@ -291,6 +292,7 @@ def load_config(self: "MyMAinWindow"):
             (self.Ui.checkBox_tag_publisher, TagInclude.PUBLISHER),
             (self.Ui.checkBox_tag_cnword, TagInclude.CNWORD),
             (self.Ui.checkBox_tag_mosaic, TagInclude.MOSAIC),
+            (self.Ui.checkBox_tag_ltx, TagInclude.LTX_CRACK),
             (self.Ui.checkBox_tag_definition, TagInclude.DEFINITION),
         )
         # endregion
@@ -523,6 +525,8 @@ def load_config(self: "MyMAinWindow"):
             (self.Ui.radioButton_fail_move_off, False),
             default=self.Ui.radioButton_fail_move_off,
         )
+        # 跳过本次运行中刮削失败的文件
+        self.Ui.checkBox_skip_failed_files.setChecked(manager.config.skip_failed_files)
         # 成功后重命名文件
         set_radio_buttons(
             manager.config.success_file_rename,
@@ -769,6 +773,8 @@ def load_config(self: "MyMAinWindow"):
             (self.Ui.checkBox_actor_photo_ne_new, EmbyAction.GRAPHIS_NEW),
             (self.Ui.checkBox_actor_photo_auto, EmbyAction.ACTOR_PHOTO_AUTO),
             (self.Ui.checkBox_actor_pic_replace, EmbyAction.ACTOR_REPLACE),
+            (self.Ui.checkBox_actor_photo_ne_ai_fix, EmbyAction.ACTOR_PHOTO_AI_FIX),
+            (self.Ui.checkBox_actor_photo_cdn, EmbyAction.ACTOR_PHOTO_CDN),
         )
         # 演员信息刮削模式
         info_mode = "all" if EmbyAction.ACTOR_INFO_ALL in emby_on else "miss"
@@ -779,11 +785,17 @@ def load_config(self: "MyMAinWindow"):
             default=self.Ui.radioButton_actor_info_miss,
         )
         # 演员照片来源
-        photo_source = "local" if EmbyAction.ACTOR_PHOTO_LOCAL in emby_on else "net"
+        if EmbyAction.ACTOR_PHOTO_LOCAL_NET in emby_on:
+            photo_source = "local_net"
+        elif EmbyAction.ACTOR_PHOTO_LOCAL in emby_on:
+            photo_source = "local"
+        else:
+            photo_source = "net"
         set_radio_buttons(
             photo_source,
             (self.Ui.radioButton_actor_photo_local, "local"),
             (self.Ui.radioButton_actor_photo_net, "net"),
+            (self.Ui.radioButton_actor_photo_local_net, "local_net"),
             default=self.Ui.radioButton_actor_photo_net,
         )
         # 演员照片刮削模式
@@ -804,6 +816,7 @@ def load_config(self: "MyMAinWindow"):
         self.Ui.lineEdit_actor_db_path.setText(manager.config.info_database_path)
         # 演员数据库
         self.Ui.checkBox_actor_db.setChecked(manager.config.use_database)
+        self.Ui.lineEdit_tmdb_api_key.setText(manager.config.tmdb_api_key)
         # endregion
 
         # region mark
@@ -883,6 +896,17 @@ def load_config(self: "MyMAinWindow"):
         )
         # endregion
 
+        # region upscale
+        # 图片超分：倍数与阈值由内部固定，界面只保留开关与作用范围
+        self.Ui.checkBox_upscale_enabled.setChecked(bool(manager.config.upscale_enabled))
+        set_checkboxes(
+            manager.config.upscale_targets,
+            (self.Ui.checkBox_upscale_poster, UpscaleTarget.POSTER),
+            (self.Ui.checkBox_upscale_thumb, UpscaleTarget.THUMB),
+        )
+        self.update_upscale_state()
+        # endregion
+
         # region network
         # 启用代理
         self.Ui.checkBox_use_proxy.setChecked(manager.config.use_proxy)
@@ -914,6 +938,8 @@ def load_config(self: "MyMAinWindow"):
         self.Ui.plainTextEdit_cookie_fc2ppvdb.setPlainText(fc2_cookie)
         # javbus cookie
         self.set_javbus_cookie.emit(manager.config.javbus)
+        # avfan cookie（搜索接口需要登录态）
+        self.set_avfan_cookie.emit(manager.config.avfan)
         # endregion
 
         # region other
@@ -1007,6 +1033,7 @@ def load_config(self: "MyMAinWindow"):
         self.dark_mode = Switch.DARK_MODE in switch_on
         apply_site_priority_theme(self)
         self.show_hide_logs(Switch.SHOW_LOGS in switch_on)
+        self.refresh_log_views_config()  # 请求日志面板是否展示明细由配置决定
 
         # 隐藏窗口设置
         if Switch.HIDE_CLOSE in switch_on:
@@ -1115,5 +1142,5 @@ def load_config(self: "MyMAinWindow"):
         except Exception:
             signal_qt.show_traceback_log(traceback.format_exc())
     else:  # ini不存在，重新创建
-        signal_qt.show_log_text(f"Create config file: {config_path} ")
+        signal_qt.show_log_text(f"已创建配置文件: {config_path} ")
         self.pushButton_init_config_clicked()

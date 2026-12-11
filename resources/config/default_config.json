@@ -1,5 +1,5 @@
 {
-  "config_version": 2,
+  "config_version": 4,
   "media_path": "D:\\Media\\Input",
   "softlink_path": "X:\\Media\\Softlink",
   "success_output_folder": "D:\\Media\\Input",
@@ -122,6 +122,7 @@
   "soft_link": 1,
   "success_file_move": true,
   "failed_file_move": false,
+  "skip_failed_files": true,
   "success_file_rename": true,
   "del_empty_folder": false,
   "show_poster": true,
@@ -152,12 +153,21 @@
     "javdbapi",
     "jav321",
     "dmm",
-    "avbase"
+    "avbase",
+    "javrate",
+    "avfan",
+    "javarchive",
+    "libredmm"
   ],
   "website_wuma": [
     "missav",
+    "caribbeancom",
+    "caribbeancompr",
+    "heyzo",
     "7mmtv",
-    "avsox"
+    "avsox",
+    "javrate",
+    "javarchive"
   ],
   "website_suren": [
     "mgstage",
@@ -171,7 +181,8 @@
     "fc2",
     "7mmtv",
     "fc2hub",
-    "fc2club"
+    "fc2club",
+    "javarchive"
   ],
   "website_oumei": [
     "theporndb"
@@ -196,6 +207,9 @@
         "avbase",
         "jav321",
         "7mmtv",
+        "caribbeancom",
+        "caribbeancompr",
+        "heyzo",
         "javdb",
         "javbus",
         "iqqtv",
@@ -204,7 +218,11 @@
         "avsox",
         "fc2hub",
         "fc2",
-        "fc2ppvdb"
+        "fc2ppvdb",
+        "javrate",
+        "avfan",
+        "javarchive",
+        "libredmm"
       ],
       "language": "zh_cn",
       "translate": true
@@ -219,6 +237,9 @@
         "avbase",
         "jav321",
         "7mmtv",
+        "caribbeancom",
+        "caribbeancompr",
+        "heyzo",
         "javdb",
         "javbus",
         "iqqtv",
@@ -227,7 +248,11 @@
         "avsox",
         "fc2hub",
         "fc2",
-        "fc2ppvdb"
+        "fc2ppvdb",
+        "javrate",
+        "avfan",
+        "javarchive",
+        "libredmm"
       ],
       "language": "undefined",
       "translate": true
@@ -242,6 +267,9 @@
         "avbase",
         "jav321",
         "7mmtv",
+        "caribbeancom",
+        "caribbeancompr",
+        "heyzo",
         "javdb",
         "javbus",
         "iqqtv",
@@ -250,7 +278,11 @@
         "avsox",
         "fc2hub",
         "fc2",
-        "fc2ppvdb"
+        "fc2ppvdb",
+        "javrate",
+        "avfan",
+        "javarchive",
+        "libredmm"
       ],
       "language": "zh_cn",
       "translate": true
@@ -265,6 +297,9 @@
         "avbase",
         "jav321",
         "7mmtv",
+        "caribbeancom",
+        "caribbeancompr",
+        "heyzo",
         "javdb",
         "javbus",
         "iqqtv",
@@ -273,7 +308,11 @@
         "avsox",
         "fc2hub",
         "fc2",
-        "fc2ppvdb"
+        "fc2ppvdb",
+        "javrate",
+        "avfan",
+        "javarchive",
+        "libredmm"
       ],
       "language": "undefined",
       "translate": true
@@ -288,6 +327,9 @@
         "avbase",
         "jav321",
         "7mmtv",
+        "caribbeancom",
+        "caribbeancompr",
+        "heyzo",
         "javdb",
         "javbus",
         "iqqtv",
@@ -296,7 +338,11 @@
         "avsox",
         "fc2hub",
         "fc2",
-        "fc2ppvdb"
+        "fc2ppvdb",
+        "javrate",
+        "avfan",
+        "javarchive",
+        "libredmm"
       ],
       "language": "zh_cn",
       "translate": true
@@ -311,6 +357,9 @@
         "avbase",
         "jav321",
         "7mmtv",
+        "caribbeancom",
+        "caribbeancompr",
+        "heyzo",
         "javdb",
         "javbus",
         "iqqtv",
@@ -319,7 +368,11 @@
         "avsox",
         "fc2hub",
         "fc2",
-        "fc2ppvdb"
+        "fc2ppvdb",
+        "javrate",
+        "avfan",
+        "javarchive",
+        "libredmm"
       ],
       "language": "zh_cn",
       "translate": true
@@ -334,6 +387,9 @@
         "avbase",
         "jav321",
         "7mmtv",
+        "caribbeancom",
+        "caribbeancompr",
+        "heyzo",
         "javdb",
         "javbus",
         "iqqtv",
@@ -342,7 +398,11 @@
         "avsox",
         "fc2hub",
         "fc2",
-        "fc2ppvdb"
+        "fc2ppvdb",
+        "javrate",
+        "avfan",
+        "javarchive",
+        "libredmm"
       ],
       "language": "zh_cn",
       "translate": true
@@ -357,6 +417,9 @@
         "avbase",
         "jav321",
         "7mmtv",
+        "caribbeancom",
+        "caribbeancompr",
+        "heyzo",
         "javdb",
         "javbus",
         "iqqtv",
@@ -365,7 +428,11 @@
         "avsox",
         "fc2hub",
         "fc2",
-        "fc2ppvdb"
+        "fc2ppvdb",
+        "javrate",
+        "avfan",
+        "javarchive",
+        "libredmm"
       ],
       "language": "zh_cn",
       "translate": true
@@ -380,6 +447,9 @@
         "avbase",
         "jav321",
         "7mmtv",
+        "caribbeancom",
+        "caribbeancompr",
+        "heyzo",
         "javdb",
         "javbus",
         "iqqtv",
@@ -388,7 +458,11 @@
         "avsox",
         "fc2hub",
         "fc2",
-        "fc2ppvdb"
+        "fc2ppvdb",
+        "javrate",
+        "avfan",
+        "javarchive",
+        "libredmm"
       ],
       "language": "zh_cn",
       "translate": true
@@ -403,6 +477,9 @@
         "avbase",
         "jav321",
         "7mmtv",
+        "caribbeancom",
+        "caribbeancompr",
+        "heyzo",
         "javdb",
         "javbus",
         "iqqtv",
@@ -411,7 +488,11 @@
         "avsox",
         "fc2hub",
         "fc2",
-        "fc2ppvdb"
+        "fc2ppvdb",
+        "javrate",
+        "avfan",
+        "javarchive",
+        "libredmm"
       ],
       "language": "zh_cn",
       "translate": true
@@ -426,6 +507,9 @@
         "avbase",
         "jav321",
         "7mmtv",
+        "caribbeancom",
+        "caribbeancompr",
+        "heyzo",
         "javdb",
         "javbus",
         "iqqtv",
@@ -434,7 +518,11 @@
         "avsox",
         "fc2hub",
         "fc2",
-        "fc2ppvdb"
+        "fc2ppvdb",
+        "javrate",
+        "avfan",
+        "javarchive",
+        "libredmm"
       ],
       "language": "zh_cn",
       "translate": true
@@ -449,6 +537,9 @@
         "avbase",
         "jav321",
         "7mmtv",
+        "caribbeancom",
+        "caribbeancompr",
+        "heyzo",
         "javdb",
         "javbus",
         "iqqtv",
@@ -457,7 +548,11 @@
         "avsox",
         "fc2hub",
         "fc2",
-        "fc2ppvdb"
+        "fc2ppvdb",
+        "javrate",
+        "avfan",
+        "javarchive",
+        "libredmm"
       ],
       "language": "undefined",
       "translate": true
@@ -472,6 +567,9 @@
         "avbase",
         "jav321",
         "7mmtv",
+        "caribbeancom",
+        "caribbeancompr",
+        "heyzo",
         "javdb",
         "javbus",
         "iqqtv",
@@ -480,7 +578,11 @@
         "avsox",
         "fc2hub",
         "fc2",
-        "fc2ppvdb"
+        "fc2ppvdb",
+        "javrate",
+        "avfan",
+        "javarchive",
+        "libredmm"
       ],
       "language": "undefined",
       "translate": true
@@ -495,6 +597,9 @@
         "avbase",
         "jav321",
         "7mmtv",
+        "caribbeancom",
+        "caribbeancompr",
+        "heyzo",
         "javdb",
         "javbus",
         "iqqtv",
@@ -503,7 +608,11 @@
         "avsox",
         "fc2hub",
         "fc2",
-        "fc2ppvdb"
+        "fc2ppvdb",
+        "javrate",
+        "avfan",
+        "javarchive",
+        "libredmm"
       ],
       "language": "undefined",
       "translate": true
@@ -518,6 +627,9 @@
         "avbase",
         "jav321",
         "7mmtv",
+        "caribbeancom",
+        "caribbeancompr",
+        "heyzo",
         "javdb",
         "javbus",
         "iqqtv",
@@ -526,7 +638,11 @@
         "avsox",
         "fc2hub",
         "fc2",
-        "fc2ppvdb"
+        "fc2ppvdb",
+        "javrate",
+        "avfan",
+        "javarchive",
+        "libredmm"
       ],
       "language": "undefined",
       "translate": true
@@ -541,6 +657,9 @@
         "avbase",
         "jav321",
         "7mmtv",
+        "caribbeancom",
+        "caribbeancompr",
+        "heyzo",
         "javdb",
         "javbus",
         "iqqtv",
@@ -549,7 +668,11 @@
         "avsox",
         "fc2hub",
         "fc2",
-        "fc2ppvdb"
+        "fc2ppvdb",
+        "javrate",
+        "avfan",
+        "javarchive",
+        "libredmm"
       ],
       "language": "undefined",
       "translate": true
@@ -564,6 +687,9 @@
         "avbase",
         "jav321",
         "7mmtv",
+        "caribbeancom",
+        "caribbeancompr",
+        "heyzo",
         "javdb",
         "javbus",
         "iqqtv",
@@ -572,7 +698,11 @@
         "avsox",
         "fc2hub",
         "fc2",
-        "fc2ppvdb"
+        "fc2ppvdb",
+        "javrate",
+        "avfan",
+        "javarchive",
+        "libredmm"
       ],
       "language": "undefined",
       "translate": true
@@ -587,6 +717,9 @@
         "avbase",
         "jav321",
         "7mmtv",
+        "caribbeancom",
+        "caribbeancompr",
+        "heyzo",
         "javdb",
         "javbus",
         "iqqtv",
@@ -595,7 +728,11 @@
         "avsox",
         "fc2hub",
         "fc2",
-        "fc2ppvdb"
+        "fc2ppvdb",
+        "javrate",
+        "avfan",
+        "javarchive",
+        "libredmm"
       ],
       "language": "undefined",
       "translate": true
@@ -610,6 +747,9 @@
         "avbase",
         "jav321",
         "7mmtv",
+        "caribbeancom",
+        "caribbeancompr",
+        "heyzo",
         "javdb",
         "javbus",
         "iqqtv",
@@ -618,7 +758,11 @@
         "avsox",
         "fc2hub",
         "fc2",
-        "fc2ppvdb"
+        "fc2ppvdb",
+        "javrate",
+        "avfan",
+        "javarchive",
+        "libredmm"
       ],
       "language": "undefined",
       "translate": true
@@ -641,6 +785,18 @@
       "custom_url": null
     },
     "avbase": {
+      "custom_url": null
+    },
+    "javrate": {
+      "custom_url": null
+    },
+    "avfan": {
+      "custom_url": null
+    },
+    "javarchive": {
+      "custom_url": null
+    },
+    "libredmm": {
       "custom_url": null
     }
   },
@@ -700,7 +856,8 @@
     "studio",
     "publisher",
     "cnword",
-    "mosaic"
+    "mosaic",
+    "ltx_crack"
   ],
   "nfo_tag_series": "系列: series",
   "nfo_tag_studio": "片商: studio",
@@ -769,7 +926,8 @@
     "actor_info_miss",
     "actor_photo_net",
     "actor_photo_all",
-    "actor_replace"
+    "actor_replace",
+    "actor_photo_ai_fix"
   ],
   "use_database": false,
   "info_database_path": "D:/Data/MDCX/Actress.db",
@@ -793,6 +951,10 @@
   "mark_pos_sub": "top_left",
   "mark_pos_mosaic": "top_right",
   "mark_pos_hd": "bottom_right",
+  "upscale_enabled": false,
+  "upscale_targets": [
+    "poster"
+  ],
   "use_proxy": true,
   "proxy": "http://127.0.0.1:7897",
   "cf_bypass_url": "",
@@ -802,6 +964,7 @@
   "theporndb_api_token": "",
   "javdb": "",
   "javbus": "",
+  "avfan": "",
   "show_web_log": true,
   "show_from_log": true,
   "show_data_log": true,
@@ -822,5 +985,6 @@
   ],
   "timed_interval": "PT40M",
   "rest_count": 500,
-  "rest_time": "PT20M"
+  "rest_time": "PT20M",
+  "tmdb_api_key": ""
 }

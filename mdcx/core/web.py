@@ -7,9 +7,11 @@ import re
 import shutil
 import time
 from asyncio import to_thread
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import aiofiles
 import aiofiles.os
@@ -22,6 +24,7 @@ from ..base.web import (
     get_dmm_trailer,
     get_imgsize,
     get_url_content_length,
+    normalize_media_url,
 )
 from ..config.enums import DownloadableFile, FixedScrapingType, HDPicSource, KeepableFile
 from ..config.manager import manager
@@ -29,6 +32,7 @@ from ..config.resource_policy import resource_policy
 from ..manual import ManualConfig
 from ..models.flags import Flags
 from ..models.log_buffer import LogBuffer
+from ..models.log_style import ICON_WARN, image_from_label, seconds
 from ..models.types import CrawlersResult, OtherInfo
 from ..signals import signal
 from ..utils import get_used_time, split_path
@@ -66,6 +70,8 @@ POSTER_DIRECT_DOWNLOAD_TYPES = {
 }
 POSTER_AUTO_BEST_MIN_CROP_AREA_RATIO = 0.70
 POSTER_AUTO_BEST_MIN_CROP_HEIGHT_RATIO = 0.80
+# 海报竖版构图下限(h/w): 只拦比 4:3 更宽的明显横版封面, 方形(1.0)、近方形与 4:3 保持原策略
+POSTER_PORTRAIT_MIN_RATIO = 0.75
 POSTER_SKIP_AMAZON_MIN_BYTES = 400 * 1024
 
 
@@ -200,6 +206,19 @@ def _is_known_image_size(size: tuple[int, int]) -> bool:
     return size[0] > 0 and size[1] > 0
 
 
+def _is_portrait_poster(size: tuple[int, int]) -> bool:
+    """是否是可用于海报的竖版构图.
+
+    海报按竖版展示, 横版图直接当 poster 会在两侧留白或被播放器裁掉主体. 部分站点
+    (如 airav) 只提供 800x537 的横版封面, 其像素面积远大于 thumb 右裁结果, 若只比面积
+    会被误判为「更优」, 因此所有海报选优都必须先过构图这一关.
+
+    阈值取 4:3(h/w=0.75): 方形图(1.0)、近方形与 4:3 一律保持原有直下策略, 避免把
+    用户已接受的方版封面改坏; 只有明显横版(3:2、16:9 等)才回退到 thumb 裁剪.
+    """
+    return _is_known_image_size(size) and size[1] >= size[0] * POSTER_PORTRAIT_MIN_RATIO
+
+
 def _dedupe_poster_candidates(candidates: list[PosterCandidate]) -> list[PosterCandidate]:
     result: list[PosterCandidate] = []
     seen: set[str] = set()
@@ -218,8 +237,16 @@ def _select_best_poster_candidate(
 ) -> PosterCandidate | None:
     known_candidates = [each for each in candidates if _is_known_image_size(each.size)]
     if not known_candidates:
-        LogBuffer.log().write("\n 🖼 Poster选优: 无可比较的 Poster 尺寸，保持原策略")
+        LogBuffer.log().write("\n 🖼 封面选优: 无可比较的封面尺寸，保持原策略")
         return candidates[0] if candidates else None
+
+    # 只有在存在可裁剪源图时才拒绝横版图: 否则回退裁剪会直接下载失败
+    if _is_known_image_size(crop_size):
+        portrait_candidates = [each for each in known_candidates if _is_portrait_poster(each.size)]
+        if not portrait_candidates:
+            LogBuffer.log().write("\n 🖼 封面选优: 候选均为横版图，改用缩略图裁剪")
+            return None
+        known_candidates = portrait_candidates
 
     best = max(known_candidates, key=lambda item: _image_area(item.size))
     if _is_known_image_size(crop_size):
@@ -229,10 +256,10 @@ def _select_best_poster_candidate(
             best_area < crop_area * POSTER_AUTO_BEST_MIN_CROP_AREA_RATIO
             or best.size[1] < crop_size[1] * POSTER_AUTO_BEST_MIN_CROP_HEIGHT_RATIO
         ):
-            LogBuffer.log().write(f"\n 🖼 Poster选优: 直下/搜索图{best.size}明显小于thumb右裁剪{crop_size}，改用裁剪")
+            LogBuffer.log().write(f"\n 🖼 封面选优: 直下/搜索图 {best.size} 明显小于缩略图右裁 {crop_size}，改用裁剪")
             return None
 
-    LogBuffer.log().write(f"\n 🖼 Poster选优: 使用 {best.source} {best.size}")
+    LogBuffer.log().write(f"\n 🖼 封面选优: 使用 {image_from_label(best.source)} {best.size}")
     return best
 
 
@@ -257,7 +284,7 @@ async def _select_poster_auto_best(
 
     known_candidates = [each for each in candidates if _is_known_image_size(each[2])]
     if not known_candidates:
-        LogBuffer.log().write("\n 🖼 Poster选优: 无可比较的 Poster 尺寸，保持原策略")
+        LogBuffer.log().write("\n 🖼 封面选优: 无可比较的封面尺寸，保持原策略")
         return
 
     best_url, best_from, best_size = max(known_candidates, key=lambda item: _image_area(item[2]))
@@ -270,28 +297,40 @@ async def _select_poster_auto_best(
             or best_size[1] < crop_size[1] * POSTER_AUTO_BEST_MIN_CROP_HEIGHT_RATIO
         ):
             result.image_download = False
-            LogBuffer.log().write(f"\n 🖼 Poster选优: 直下/搜索图{best_size}明显小于thumb右裁剪{crop_size}，改用裁剪")
+            LogBuffer.log().write(f"\n 🖼 封面选优: 直下/搜索图 {best_size} 明显小于缩略图右裁 {crop_size}，改用裁剪")
             return
 
     result.poster = best_url
     result.poster_from = best_from
     result.image_download = True
-    LogBuffer.log().write(f"\n 🖼 Poster选优: 使用 {best_from} {best_size}")
+    LogBuffer.log().write(f"\n 🖼 封面选优: 使用 {image_from_label(best_from)} {best_size}")
 
 
 async def _is_existing_poster_better_than_youma_crop(
     result: CrawlersResult,
     other: OtherInfo,
     media_context: MediaResourceContext | None = None,
+    *,
+    require_portrait: bool = False,
 ) -> bool:
+    """现有 Poster 是否不弱于 thumb 右裁剪.
+
+    require_portrait=True 时会拒绝横版封面: 面积再大也是左右留白的构图, 不能直接当海报.
+    仅在决定「是否允许直下」时开启; 判断「要不要再搜 Amazon 高清图」时保持原逻辑,
+    避免改变既有的搜索行为与耗时.
+    """
     poster_size = await _get_image_size(result.poster, media_context)
     if not _is_known_image_size(poster_size):
-        LogBuffer.log().write("\n 🖼 Amazon搜索：当前 Poster 尺寸未知，继续搜索高清图")
+        LogBuffer.log().write("\n 🖼 Amazon 搜索: 当前封面尺寸未知，继续搜索高清图")
         return False
 
     crop_size = await _get_thumb_right_crop_size_from_path(other.fanart_path or other.thumb_path)
     if not _is_known_image_size(crop_size):
         return True
+
+    if require_portrait and not _is_portrait_poster(poster_size):
+        LogBuffer.log().write(f"\n 🖼 封面策略: 当前封面 {poster_size} 为横版图，改用缩略图裁剪")
+        return False
 
     poster_area = _image_area(poster_size)
     crop_area = _image_area(crop_size)
@@ -321,7 +360,7 @@ async def _should_skip_amazon_for_existing_poster(
         if not await _is_existing_poster_better_than_youma_crop(result, other, media_context):
             return False
     elif not _is_known_image_size(await _get_image_size(result.poster, media_context)):
-        LogBuffer.log().write("\n 🖼 Amazon搜索：当前 Poster 尺寸未知，继续搜索高清图")
+        LogBuffer.log().write("\n 🖼 Amazon 搜索: 当前封面尺寸未知，继续搜索高清图")
         return False
 
     content_length = (
@@ -330,16 +369,16 @@ async def _should_skip_amazon_for_existing_poster(
         else await get_url_content_length(result.poster)
     )
     if not content_length:
-        LogBuffer.log().write("\n 🖼 Amazon搜索：当前 Poster 大小未知，继续搜索高清图")
+        LogBuffer.log().write("\n 🖼 Amazon 搜索: 当前封面大小未知，继续搜索高清图")
         return False
 
     if content_length < POSTER_SKIP_AMAZON_MIN_BYTES:
-        LogBuffer.log().write(f"\n 🖼 Amazon搜索：当前 Poster 大小({content_length // 1024}KB)低于阈值，继续搜索高清图")
+        LogBuffer.log().write(f"\n 🖼 Amazon 搜索: 当前封面 {content_length // 1024}KB，低于阈值，继续搜索高清图")
         return False
 
     if result.scraping_type == FixedScrapingType.YOUMA and not poster_auto_best:
         result.image_download = True
-    LogBuffer.log().write(f"\n 🖼 Amazon搜索：当前 Poster 已足够清晰({content_length // 1024}KB)，跳过 Amazon")
+    LogBuffer.log().write(f"\n 🖼 Amazon 搜索: 当前封面 {content_length // 1024}KB 已足够清晰，跳过 Amazon")
     return True
 
 
@@ -408,21 +447,93 @@ def _cover_similarity(img_a: Image.Image, img_b: Image.Image) -> tuple[float, fl
         prepared_b.close()
 
 
+ORB_RESCUE_MIN_INLIERS = 25
+
+
+def _orb_inlier_count(img_a: Image.Image, img_b: Image.Image) -> int:
+    """用 ORB + RANSAC 统计可靠匹配点。
+
+    aHash 对整条腰带、换色版本过于敏感，实测会把同一封面的合法版本判成 0.77；
+    ORB 在这类样本上仍有 270+ 内点，而不同作品的内点为 0，适合作为兜底判据。
+    """
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return 0
+
+    def to_gray(img: Image.Image):
+        copied = img.copy()
+        try:
+            copied.thumbnail((480, 720))
+            return np.asarray(copied.convert("L"))
+        finally:
+            copied.close()
+
+    try:
+        gray_a, gray_b = to_gray(img_a), to_gray(img_b)
+        orb = cv2.ORB_create(nfeatures=600, fastThreshold=12)
+        keypoints_a, descriptors_a = orb.detectAndCompute(gray_a, None)
+        keypoints_b, descriptors_b = orb.detectAndCompute(gray_b, None)
+        if descriptors_a is None or descriptors_b is None:
+            return 0
+        matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
+        matches = matcher.knnMatch(descriptors_a, descriptors_b, k=2)
+        good = [match for match, sibling in matches if match.distance < 0.75 * sibling.distance]
+        if len(good) < 8:
+            return 0
+        src = np.float32([keypoints_a[match.queryIdx].pt for match in good]).reshape(-1, 1, 2)
+        dst = np.float32([keypoints_b[match.trainIdx].pt for match in good]).reshape(-1, 1, 2)
+        _, mask = cv2.findHomography(src, dst, cv2.RANSAC, 5.0)
+        return int(mask.sum()) if mask is not None else 0
+    except Exception:
+        return 0
+
+
 async def _download_image_to_memory(url: str, media_context: MediaResourceContext | None = None) -> Image.Image | None:
     if not url or not re.match(r"^https?://", url, flags=re.I):
         return None
     if media_context is not None:
         img = await media_context.open_rgb_image(url)
         if img is None:
-            LogBuffer.log().write("\n 🟡 Amazon图片校验：读取参考图失败")
+            LogBuffer.log().write("\n ⚠️ Amazon 图片校验: 读取参考图失败")
         return img
     async with manager.acquire_computed() as computed:
         content, error = await computed.async_client.get_content(url)
     if not content:
         if error:
-            LogBuffer.log().write(f"\n 🟡 Amazon图片校验：读取参考图失败 {error}")
+            LogBuffer.log().write(f"\n ⚠️ Amazon 图片校验: 读取参考图失败 {error}")
         return None
     return await to_thread(_open_rgb_image_from_bytes, content)
+
+
+def _match_amazon_reference_images(
+    amazon_img: Image.Image,
+    reference_images: list[tuple[str, Image.Image]],
+) -> tuple[bool, str, float, float, float, int]:
+    """比对 Amazon 封面与所有参考图，返回 (是否通过, 参考来源, 分数, hash, hist, ORB内点)。
+
+    主判据沿用 0.82 / 0.86 / 0.70；主判据不通过、但结构高度一致时再用 ORB 兜底，
+    避免腰带、换色版本被 aHash 误杀。
+    """
+    best: tuple[float, str, float, float] = (0.0, "", 0.0, 0.0)
+    rescue: tuple[float, float, float, str, int] | None = None
+    for source, reference_img in reference_images:
+        score, hash_similarity, hist_similarity = _cover_similarity(amazon_img, reference_img)
+        if score > best[0]:
+            best = (score, source, hash_similarity, hist_similarity)
+        if score >= 0.82 and hash_similarity >= 0.86 and hist_similarity >= 0.70:
+            return True, source, score, hash_similarity, hist_similarity, 0
+        if rescue is None:
+            # aHash 对腰带、换色版本不敏感度不足，用 ORB 内点做结构兜底；
+            # 实测 56 个不同作品封面 ORB 内点为 0，同一封面加腰带仍有 270+。
+            inliers = _orb_inlier_count(amazon_img, reference_img)
+            if inliers >= ORB_RESCUE_MIN_INLIERS:
+                rescue = (score, hash_similarity, hist_similarity, source, inliers)
+    if rescue is not None:
+        score, hash_similarity, hist_similarity, source, inliers = rescue
+        return True, source, score, hash_similarity, hist_similarity, inliers
+    return False, best[1], best[0], best[2], best[3], 0
 
 
 async def _verify_soft_amazon_poster(
@@ -435,18 +546,19 @@ async def _verify_soft_amazon_poster(
     strict: bool = False,
 ) -> bool:
     verify_mode = "严格模式" if strict else "软匹配"
-    LogBuffer.log().write(f"\n 🔎 Amazon图片校验：{verify_mode}，开始与已获取图片比对")
+    LogBuffer.log().write(f"\n 🔎 Amazon 图片校验: {verify_mode}，开始与已获取图片比对")
     amazon_img = await _download_image_to_memory(amazon_url, media_context)
     if amazon_img is None:
-        LogBuffer.log().write("\n 🟡 Amazon图片校验未通过：Amazon图片读取失败")
+        LogBuffer.log().write("\n ⚠️ Amazon 图片校验未通过: Amazon 图片读取失败")
         return False
 
     reference_images: list[tuple[str, Image.Image]] = []
     if thumb_path and await aiofiles.os.path.exists(thumb_path):
         thumb_img = await to_thread(_load_rgb_image_from_path, thumb_path)
         if thumb_img is not None:
+            # 原图与右裁都保留：竖版 thumb 右裁会切掉主体，横版拼图则相反，取两者较高分。
+            reference_images.append(("thumb", thumb_img))
             reference_images.append(("thumb right", await to_thread(_cut_thumb_right_image, thumb_img)))
-            thumb_img.close()
 
     if (
         original_poster_url
@@ -460,29 +572,33 @@ async def _verify_soft_amazon_poster(
 
     if not reference_images:
         amazon_img.close()
-        LogBuffer.log().write("\n 🟡 Amazon图片校验跳过：没有可用参考图，已放弃软匹配图片")
+        LogBuffer.log().write("\n ⚠️ Amazon 图片校验跳过: 没有可用参考图，已放弃软匹配图片")
         return False
 
-    best: tuple[float, str, float, float] = (0.0, "", 0.0, 0.0)
     try:
-        for source, reference_img in reference_images:
-            score, hash_similarity, hist_similarity = await to_thread(_cover_similarity, amazon_img, reference_img)
-            if score > best[0]:
-                best = (score, source, hash_similarity, hist_similarity)
-            if score >= 0.82 and hash_similarity >= 0.86 and hist_similarity >= 0.70:
-                LogBuffer.log().write(
-                    f"\n 🟢 Amazon图片校验通过：参考({source}) "
-                    f"相似度({score:.2f}) hash({hash_similarity:.2f}) hist({hist_similarity:.2f})"
-                )
-                return True
+        passed, source, score, hash_similarity, hist_similarity, inliers = await to_thread(
+            _match_amazon_reference_images, amazon_img, reference_images
+        )
     finally:
         amazon_img.close()
         for _, reference_img in reference_images:
             reference_img.close()
 
-    score, source, hash_similarity, hist_similarity = best
+    if passed:
+        if inliers:
+            LogBuffer.log().write(
+                f"\n ✅ Amazon图片校验通过：ORB救援(参考 {source}) 内点({inliers}) "
+                f"相似度({score:.2f}) hash({hash_similarity:.2f}) hist({hist_similarity:.2f})"
+            )
+        else:
+            LogBuffer.log().write(
+                f"\n ✅ Amazon图片校验通过：参考({source}) "
+                f"相似度({score:.2f}) hash({hash_similarity:.2f}) hist({hist_similarity:.2f})"
+            )
+        return True
+
     LogBuffer.log().write(
-        f"\n 🟡 Amazon图片校验未通过：最高参考({source or 'none'}) "
+        f"\n ⚠️ Amazon图片校验未通过：最高参考({source or 'none'}) "
         f"相似度({score:.2f}) hash({hash_similarity:.2f}) hist({hist_similarity:.2f})，已放弃软匹配图片"
     )
     return False
@@ -561,7 +677,7 @@ async def trailer_download(
                     trailer_new_folder_path
                 ):
                     await to_thread(shutil.rmtree, trailer_new_folder_path, ignore_errors=True)
-        LogBuffer.log().write(f"\n 🍀 Trailer done! (old)({get_used_time(start_time)}s) ")
+        LogBuffer.log().write(f"\n ✅ 预告片完成 沿用本地  {seconds(get_used_time(start_time))} ")
         return True
 
     # 带文件名时，选择下载不保留，或者选择保留但没有预告片，检查是否有其他分集已下载或本地预告片
@@ -571,7 +687,7 @@ async def trailer_download(
         if await aiofiles.os.path.exists(trailer_file_path):
             await delete_file_async(trailer_file_path)
         await copy_file_async(done_trailer_path, trailer_file_path)
-        LogBuffer.log().write(f"\n 🍀 Trailer done! (copy trailer)({get_used_time(start_time)}s)")
+        LogBuffer.log().write(f"\n ✅ 预告片完成 复制预告片  {seconds(get_used_time(start_time))}")
         return
 
     # 不下载时返回（选择不下载保留，但本地并不存在，此时返回）
@@ -579,9 +695,10 @@ async def trailer_download(
         return
 
     if ".fc2.com/" in trailer_url and "mid=" in trailer_url and "/up/" in trailer_url:
-        tips = "🟡 FC2 预告片链接为带 mid 参数的临时地址，建议仅用于当前任务立即下载，后续直接复用远程链接可能失效。"
-        LogBuffer.log().write("\n " + tips)
-        signal.add_log(tips)
+        # 只写主日志一次: 历史上这里同时写详情块与请求日志, 同一条信息出现两遍
+        signal.show_log_text(
+            f" {ICON_WARN} FC2 预告片链接带 mid 临时参数，仅适合本次立即下载，后续复用远程链接可能失效"
+        )
 
     # 下载预告片,检测链接有效性
     content_length = await check_url(trailer_url, length=True)
@@ -592,7 +709,7 @@ async def trailer_download(
 
         # 开始下载
         download_files = manager.config.download_files
-        signal.show_traceback_log(f"🍔 {result.number} download trailer... {trailer_url}")
+        signal.show_log_text(f"ℹ️ {result.number} 开始下载预告片 {trailer_url}")
         trailer_file_path_temp = trailer_file_path
         if await aiofiles.os.path.exists(trailer_file_path):
             trailer_file_path_temp = trailer_file_path.with_suffix(".[DOWNLOAD].mp4")
@@ -600,9 +717,9 @@ async def trailer_download(
             file_size = await aiofiles.os.path.getsize(trailer_file_path_temp)
             if file_size >= content_length or DownloadableFile.IGNORE_SIZE in download_files:
                 LogBuffer.log().write(
-                    f"\n 🍀 Trailer done! ({result.trailer_from} {file_size}/{content_length})({get_used_time(start_time)}s) "
+                    f"\n ✅ Trailer done! ({result.trailer_from} {file_size}/{content_length}){seconds(get_used_time(start_time))} "
                 )
-                signal.show_traceback_log(f"✅ {result.number} trailer done!")
+                signal.show_log_text(f"✅ {result.number} 预告片下载完成")
                 if trailer_file_path_temp != trailer_file_path:
                     await move_file_async(trailer_file_path_temp, trailer_file_path)
                     await delete_file_async(trailer_file_path_temp)
@@ -619,12 +736,12 @@ async def trailer_download(
                 return True
             else:
                 LogBuffer.log().write(
-                    f"\n 🟠 Trailer size is incorrect! delete it! ({result.trailer_from} {file_size}/{content_length}) "
+                    f"\n ⚠️ Trailer size is incorrect! delete it! ({result.trailer_from} {file_size}/{content_length}) "
                 )
 
         # 删除下载失败的文件
         await delete_file_async(trailer_file_path_temp)
-        LogBuffer.log().write(f"\n 🟠 Trailer download failed! ({trailer_url}) ")
+        LogBuffer.log().write(f"\n ⚠️ 预告片下载失败 ({trailer_url}) ")
 
     if await aiofiles.os.path.exists(trailer_file_path):  # 使用旧文件
         done_trailer_path = Flags.file_done_dic.get(result.number, {}).get("trailer")
@@ -637,8 +754,8 @@ async def trailer_download(
                     trailer_new_folder_path
                 ):
                     await to_thread(shutil.rmtree, trailer_new_folder_path, ignore_errors=True)
-        LogBuffer.log().write("\n 🟠 Trailer download failed! 将继续使用之前的本地文件！")
-        LogBuffer.log().write(f"\n 🍀 Trailer done! (old)({get_used_time(start_time)}s)")
+        LogBuffer.log().write("\n ⚠️ 预告片下载失败 将沿用之前的本地文件")
+        LogBuffer.log().write(f"\n ✅ 预告片完成 沿用本地  {seconds(get_used_time(start_time))}")
         return True
 
 
@@ -662,11 +779,11 @@ async def _get_big_poster(
 
     # 保持原有类型白名单，仅额外排除素人番号
     if result.scraping_type == FixedScrapingType.SUREN:
-        LogBuffer.log().write("\n 🔎 Amazon搜索：检测为素人番号，已跳过")
+        LogBuffer.log().write("\n 🔎 Amazon 搜索: 检测为素人番号，已跳过")
     elif _should_search_amazon(result):
         skip_poster_size_precheck = manager.config.amazon_skip_poster_size_precheck
         if skip_poster_size_precheck:
-            LogBuffer.log().write("\n 🖼 Amazon搜索：已跳过前置 Poster 大小校验，继续搜索高清图")
+            LogBuffer.log().write("\n 🖼 Amazon 搜索: 已跳过前置封面大小校验，继续搜索高清图")
         elif await _should_skip_amazon_for_existing_poster(
             result,
             other,
@@ -681,6 +798,19 @@ async def _get_big_poster(
         for key, value in ManualConfig.SPECIAL_WORD.items():
             originaltitle_amazon_replaced = originaltitle_amazon_replaced.replace(key, value)
             series_replaced = series_replaced.replace(key, value)
+
+        async def _verify_candidate(url: str, is_hard: bool) -> bool:
+            if is_hard and not manager.config.amazon_strict_pic_verify:
+                return True
+            return await _verify_soft_amazon_poster(
+                url,
+                thumb_path=other.thumb_path,
+                original_poster_url=poster_url,
+                original_poster_from=poster_from_before_amazon,
+                media_context=media_context,
+                strict=manager.config.amazon_strict_pic_verify,
+            )
+
         hd_pic_url = await get_big_pic_by_amazon(
             result,
             originaltitle_amazon_replaced,
@@ -689,12 +819,18 @@ async def _get_big_poster(
             originaltitle_amazon_raw,
             series_raw,
             media_context=media_context,
+            verify=_verify_candidate,
         )
         amazon_url = hd_pic_url or (result.poster if result.poster_from == "Amazon" else "")
         amazon_is_hd = bool(hd_pic_url)
         if amazon_url:
             amazon_match_is_hard = is_amazon_hard_match(result)
-            should_verify_amazon = manager.config.amazon_strict_pic_verify or not amazon_match_is_hard
+            # 高清候选在 get_big_pic_by_amazon 内部已经逐个校验过，这里只处理低清兜底图，
+            # 避免同一张图重复下载、重复比对。
+            already_verified = bool(getattr(result, "amazon_match_verified", False))
+            should_verify_amazon = not already_verified and (
+                manager.config.amazon_strict_pic_verify or not amazon_match_is_hard
+            )
             amazon_verify_passed = not should_verify_amazon or await _verify_soft_amazon_poster(
                 amazon_url,
                 thumb_path=other.thumb_path,
@@ -710,7 +846,7 @@ async def _get_big_poster(
                     result.image_download = image_download_before_amazon
                     hd_pic_url = amazon_url if amazon_is_hd else ""
                     if hd_pic_url:
-                        LogBuffer.log().write(f"\n 🖼 HD Poster found! (Amazon)({get_used_time(start_time)}s)")
+                        LogBuffer.log().write(f"\n 🖼 高清封面已获取 Amazon {seconds(get_used_time(start_time))}")
                     return PosterCandidate("Amazon", amazon_url, True)
                 else:
                     result.poster = amazon_url
@@ -727,7 +863,9 @@ async def _get_big_poster(
     # 如果找到了高清链接，则替换
     if hd_pic_url:
         result.image_download = True
-        LogBuffer.log().write(f"\n 🖼 HD Poster found! ({result.poster_from})({get_used_time(start_time)}s)")
+        LogBuffer.log().write(
+            f"\n 🖼 高清封面已获取 {image_from_label(result.poster_from)}  {seconds(get_used_time(start_time))}"
+        )
 
     return result
 
@@ -753,7 +891,7 @@ async def thumb_download(
 
     # 本地存在 thumb.jpg，且勾选保留旧文件时，不下载
     if thumb_path and thumb_policy.should_keep:
-        LogBuffer.log().write(f"\n 🍀 Thumb done! (old)({get_used_time(start_time)}s) ")
+        LogBuffer.log().write(f"\n ✅ 缩略图完成 沿用本地  {seconds(get_used_time(start_time))} ")
         return True
 
     # 如果thumb不下载，看fanart、poster要不要下载，都不下载则返回
@@ -777,7 +915,7 @@ async def thumb_download(
             and split_path(done_thumb_path)[0] == split_path(thumb_final_path)[0]
         ):
             await copy_file_async(done_thumb_path, thumb_final_path)
-            LogBuffer.log().write(f"\n 🍀 Thumb done! (copy cd-thumb)({get_used_time(start_time)}s) ")
+            LogBuffer.log().write(f"\n ✅ 缩略图完成 复制 CD 缩略图  {seconds(get_used_time(start_time))} ")
             result.thumb_from = "copy cd-thumb"
             other.thumb_path = thumb_final_path
             return True
@@ -800,7 +938,7 @@ async def thumb_download(
             cover_from, cover_url = each
             if not cover_url:
                 LogBuffer.log().write(
-                    f"\n 🟠 检测到 Thumb 图片失效! 跳过！({cover_from})({get_used_time(start_time)}s) " + each[1]
+                    f"\n ⚠️ 检测到 Thumb 图片失效! 跳过！{cover_from}  {seconds(get_used_time(start_time))} " + each[1]
                 )
                 continue
             result.thumb_from = cover_from
@@ -818,26 +956,28 @@ async def thumb_download(
                     if cd_part:
                         Flags.file_done_dic[result.number].update({"thumb": thumb_final_path})
                     other.thumb_marked = False  # 表示还没有走加水印流程
-                    LogBuffer.log().write(f"\n 🍀 Thumb done! ({result.thumb_from})({get_used_time(start_time)}s) ")
+                    LogBuffer.log().write(
+                        f"\n ✅ 缩略图完成 {image_from_label(result.thumb_from)}  {seconds(get_used_time(start_time))} "
+                    )
                     other.thumb_path = thumb_final_path
                     return True
-                LogBuffer.log().write(f"\n 🟠 Thumb download failed! {cover_from}: {cover_url} ")
+                LogBuffer.log().write(f"\n ⚠️ 缩略图下载失败 {cover_from}: {cover_url} ")
     else:
-        LogBuffer.log().write("\n 🟠 Thumb url is empty! ")
+        LogBuffer.log().write("\n ⚠️ 缩略图地址为空 ")
 
     # 下载失败，本地有图
     if thumb_path:
-        LogBuffer.log().write("\n 🟠 Thumb download failed! 将继续使用之前的图片！")
-        LogBuffer.log().write(f"\n 🍀 Thumb done! (old)({get_used_time(start_time)}s) ")
+        LogBuffer.log().write("\n ⚠️ 缩略图下载失败 将沿用之前的图片")
+        LogBuffer.log().write(f"\n ✅ 缩略图完成 沿用本地  {seconds(get_used_time(start_time))} ")
         return True
     else:
         if DownloadableFile.IGNORE_PIC_FAIL in manager.config.download_files:
-            LogBuffer.log().write("\n 🟠 Thumb download failed! (你已勾选「图片下载失败时，不视为失败！」) ")
-            LogBuffer.log().write(f"\n 🍀 Thumb done! (none)({get_used_time(start_time)}s)")
+            LogBuffer.log().write("\n ⚠️ 缩略图下载失败 （已勾选「图片下载失败时，不视为失败」） ")
+            LogBuffer.log().write(f"\n ✅ 缩略图完成 跳过  {seconds(get_used_time(start_time))}")
             return True
         else:
             LogBuffer.log().write(
-                "\n 🔴 Thumb download failed! 你可以到「设置」-「下载」，勾选「图片下载失败时，不视为失败！」 "
+                "\n ❌ Thumb download failed! 你可以到「设置」-「下载」，勾选「图片下载失败时，不视为失败！」 "
             )
             LogBuffer.error().write(
                 "Thumb download failed! 你可以到「设置」-「下载」，勾选「图片下载失败时，不视为失败！」"
@@ -913,19 +1053,19 @@ async def _download_poster_candidate(
     poster_final_path_temp: Path,
     media_context: MediaResourceContext | None = None,
 ) -> bool:
-    LogBuffer.log().write(f"\n 🖼 Poster策略: 尝试直下 Poster ({candidate.source})")
+    LogBuffer.log().write(f"\n 🖼 封面策略: 尝试直下 封面 ({candidate.source})")
     start_time = time.time()
     if media_context is not None:
         downloaded = await media_context.save_image(candidate.url, poster_final_path_temp, folder_new_path)
     else:
         downloaded = await download_file_with_filepath(candidate.url, poster_final_path_temp, folder_new_path)
     if not downloaded:
-        LogBuffer.log().write(f"\n 🟠 Poster download failed! {candidate.source}: {candidate.url} ")
+        LogBuffer.log().write(f"\n ⚠️ 封面下载失败 {candidate.source}: {candidate.url} ")
         return False
 
     poster_size = await check_pic_async(poster_final_path_temp)
     if not poster_size:
-        LogBuffer.log().write(f"\n 🟠 Poster download failed! {candidate.source}: {candidate.url} ")
+        LogBuffer.log().write(f"\n ⚠️ 封面下载失败 {candidate.source}: {candidate.url} ")
         return False
 
     if poster_final_path_temp != poster_final_path:
@@ -938,7 +1078,7 @@ async def _download_poster_candidate(
     result.image_download = candidate.image_download or result.image_download
     other.poster_marked = False  # 下载的图，还没加水印
     other.poster_path = poster_final_path
-    LogBuffer.log().write(f"\n 🍀 Poster done! ({candidate.source})({get_used_time(start_time)}s)")
+    LogBuffer.log().write(f"\n ✅ 封面完成 {candidate.source}  {seconds(get_used_time(start_time))}")
     return True
 
 
@@ -949,9 +1089,10 @@ async def _allow_youma_direct_poster_without_auto_best(
 ) -> None:
     if result.scraping_type != FixedScrapingType.YOUMA or result.image_download or not result.poster:
         return
-    if await _is_existing_poster_better_than_youma_crop(result, other, media_context):
+    # 直下决定要求竖版构图: 横版封面即使面积更大也不能当海报
+    if await _is_existing_poster_better_than_youma_crop(result, other, media_context, require_portrait=True):
         result.image_download = True
-        LogBuffer.log().write("\n 🖼 Poster策略: 当前 Poster 不弱于 thumb 右裁剪，允许直下")
+        LogBuffer.log().write("\n 🖼 封面策略: 当前 封面 不弱于 thumb 右裁剪，允许直下")
 
 
 async def poster_download(
@@ -982,7 +1123,7 @@ async def poster_download(
 
     # 本地有poster时，且勾选保留旧文件时，不下载
     if poster_path and poster_policy.should_keep:
-        LogBuffer.log().write(f"\n 🍀 Poster done! (old)({get_used_time(start_time)}s)")
+        LogBuffer.log().write(f"\n ✅ 封面完成 沿用本地  {seconds(get_used_time(start_time))}")
         return True
 
     # 不下载时返回
@@ -1000,7 +1141,7 @@ async def poster_download(
             await copy_file_async(done_poster_path, poster_final_path)
             result.poster_from = "copy cd-poster"
             other.poster_path = poster_final_path
-            LogBuffer.log().write(f"\n 🍀 Poster done! (copy cd-poster)({get_used_time(start_time)}s)")
+            LogBuffer.log().write(f"\n ✅ 封面完成 复制 CD 封面  {seconds(get_used_time(start_time))}")
             return True
 
     # 命中对应的“不裁剪直接复制缩略图”选项时，直接复制 thumb。
@@ -1011,8 +1152,8 @@ async def poster_download(
             other.poster_marked = other.thumb_marked
             result.poster_from = "copy thumb"
             other.poster_path = poster_final_path
-            LogBuffer.log().write(f"\n 🖼 Poster策略: 命中直复制缩略图({result.scraping_type.value})")
-            LogBuffer.log().write(f"\n 🍀 Poster done! (copy thumb)({get_used_time(start_time)}s)")
+            LogBuffer.log().write(f"\n 🖼 封面策略: 命中直复制缩略图({result.scraping_type.value})")
+            LogBuffer.log().write(f"\n ✅ 封面完成 复制缩略图  {seconds(get_used_time(start_time))}")
             return True
 
     poster_auto_best = (
@@ -1031,7 +1172,7 @@ async def poster_download(
     if _is_vr_result(result) and result.poster:
         result.image_download = True
         if poster_auto_best:
-            LogBuffer.log().write("\n 🖼 Poster选优: VR作品保持直下 Poster 策略")
+            LogBuffer.log().write("\n 🖼 封面选优: VR作品保持直下 封面 策略")
     if not poster_auto_best:
         await _allow_youma_direct_poster_without_auto_best(result, other, media_context)
 
@@ -1077,7 +1218,7 @@ async def poster_download(
             ):
                 return True
             failed_urls.add(MediaResourceContext.normalize_url(best_candidate.url))
-            LogBuffer.log().write("\n 🖼 Poster选优: 移除失败候选后重新比较")
+            LogBuffer.log().write("\n 🖼 封面选优: 移除失败候选后重新比较")
     else:
         for candidate in poster_candidates:
             if await _download_poster_candidate(
@@ -1096,12 +1237,12 @@ async def poster_download(
     if not poster_path and not thumb_path:
         other.poster_path = None
         if DownloadableFile.IGNORE_PIC_FAIL in download_files:
-            LogBuffer.log().write("\n 🟠 Poster download failed! (你已勾选「图片下载失败时，不视为失败！」) ")
-            LogBuffer.log().write(f"\n 🍀 Poster done! (none)({get_used_time(start_time)}s)")
+            LogBuffer.log().write("\n ⚠️ 封面下载失败 （已勾选「图片下载失败时，不视为失败」） ")
+            LogBuffer.log().write(f"\n ✅ 封面完成 跳过  {seconds(get_used_time(start_time))}")
             return True
         else:
             LogBuffer.log().write(
-                "\n 🔴 Poster download failed! 你可以到「设置」-「下载」，勾选「图片下载失败时，不视为失败！」 "
+                "\n ❌ Poster download failed! 你可以到「设置」-「下载」，勾选「图片下载失败时，不视为失败！」 "
             )
             LogBuffer.error().write(
                 "Poster download failed! 你可以到「设置」-「下载」，勾选「图片下载失败时，不视为失败！」"
@@ -1126,19 +1267,17 @@ async def poster_download(
 
     # 裁剪失败，本地有图
     if poster_path:
-        LogBuffer.log().write("\n 🟠 Poster cut failed! 将继续使用之前的图片！")
-        LogBuffer.log().write(f"\n 🍀 Poster done! (old)({get_used_time(start_time)}s) ")
+        LogBuffer.log().write("\n ⚠️ 封面裁剪失败 将沿用之前的图片")
+        LogBuffer.log().write(f"\n ✅ 封面完成 沿用本地  {seconds(get_used_time(start_time))} ")
         return True
     else:
         if DownloadableFile.IGNORE_PIC_FAIL in download_files:
-            LogBuffer.log().write("\n 🟠 Poster cut failed! (你已勾选「图片下载失败时，不视为失败！」) ")
-            LogBuffer.log().write(f"\n 🍀 Poster done! (none)({get_used_time(start_time)}s)")
+            LogBuffer.log().write("\n ⚠️ 封面裁剪失败 （已勾选「图片下载失败时，不视为失败」） ")
+            LogBuffer.log().write(f"\n ✅ 封面完成 跳过  {seconds(get_used_time(start_time))}")
             return True
         else:
-            LogBuffer.log().write(
-                "\n 🔴 Poster cut failed! 你可以到「设置」-「下载」，勾选「图片下载失败时，不视为失败！」 "
-            )
-            LogBuffer.error().write("Poster failed！你可以到「设置」-「下载」，勾选「图片下载失败时，不视为失败！」")
+            LogBuffer.log().write("\n ❌ 封面裁剪失败，可在「设置」-「下载」勾选「图片下载失败时，不视为失败」")
+            LogBuffer.error().write("封面裁剪失败，可在「设置」-「下载」勾选「图片下载失败时，不视为失败」")
             return False
 
 
@@ -1171,7 +1310,7 @@ async def fanart_download(
 
     # 保留，并且本地存在 fanart.jpg，不下载返回
     if fanart_policy.should_keep and fanart_path:
-        LogBuffer.log().write(f"\n 🍀 Fanart done! (old)({get_used_time(start_time)}s)")
+        LogBuffer.log().write(f"\n ✅ 背景图完成 沿用本地  {seconds(get_used_time(start_time))}")
         return True
 
     # 不下载时，返回
@@ -1190,7 +1329,7 @@ async def fanart_download(
                 await delete_file_async(fanart_path)
             await copy_file_async(done_fanart_path, fanart_final_path)
             other.fanart_path = fanart_final_path
-            LogBuffer.log().write(f"\n 🍀 Fanart done! (copy cd-fanart)({get_used_time(start_time)}s)")
+            LogBuffer.log().write(f"\n ✅ 背景图完成 复制 CD 背景图  {seconds(get_used_time(start_time))}")
             return True
 
     # 复制thumb
@@ -1200,25 +1339,25 @@ async def fanart_download(
         await copy_file_async(thumb_path, fanart_final_path)
         other.fanart_path = fanart_final_path
         other.fanart_marked = other.thumb_marked
-        LogBuffer.log().write(f"\n 🍀 Fanart done! (copy thumb)({get_used_time(start_time)}s)")
+        LogBuffer.log().write(f"\n ✅ 背景图完成 复制缩略图  {seconds(get_used_time(start_time))}")
         if cd_part:
             Flags.file_done_dic[number].update({"fanart": fanart_final_path})
         return True
     else:
         # 本地有 fanart 时，不下载
         if fanart_path:
-            LogBuffer.log().write("\n 🟠 Fanart copy failed! 未找到 thumb 图片，将继续使用之前的图片！")
-            LogBuffer.log().write(f"\n 🍀 Fanart done! (old)({get_used_time(start_time)}s)")
+            LogBuffer.log().write("\n ⚠️ 背景图复制失败 未找到缩略图，将沿用之前的图片")
+            LogBuffer.log().write(f"\n ✅ 背景图完成 沿用本地  {seconds(get_used_time(start_time))}")
             return True
 
         else:
             if DownloadableFile.IGNORE_PIC_FAIL in download_files:
-                LogBuffer.log().write("\n 🟠 Fanart failed! (你已勾选「图片下载失败时，不视为失败！」) ")
-                LogBuffer.log().write(f"\n 🍀 Fanart done! (none)({get_used_time(start_time)}s)")
+                LogBuffer.log().write("\n ⚠️ 背景图失败 （已勾选「图片下载失败时，不视为失败」） ")
+                LogBuffer.log().write(f"\n ✅ 背景图完成 跳过  {seconds(get_used_time(start_time))}")
                 return True
             else:
                 LogBuffer.log().write(
-                    "\n 🔴 Fanart failed! 你可以到「设置」-「下载」，勾选「图片下载失败时，不视为失败！」 "
+                    "\n ❌ Fanart failed! 你可以到「设置」-「下载」，勾选「图片下载失败时，不视为失败！」 "
                 )
                 LogBuffer.error().write(
                     "Fanart 下载失败！你可以到「设置」-「下载」，勾选「图片下载失败时，不视为失败！」"
@@ -1226,7 +1365,52 @@ async def fanart_download(
                 return False
 
 
-async def extrafanart_download(extrafanart: list[str], extrafanart_from: str, folder_new_path: Path) -> bool | None:
+def _extrafanart_group_key(url: str) -> str:
+    """归一化剧照链接，用于判断不同来源是否指向同一组图片"""
+    normalized = normalize_media_url(url)
+    if normalized.startswith("//"):
+        normalized = f"https:{normalized}"
+    parts = urlsplit(normalized)
+    if not parts.netloc:
+        return normalized
+    query = f"?{parts.query}" if parts.query else ""
+    return f"{parts.netloc.lower()}{parts.path}{query}"
+
+
+def _extrafanart_group_signature(urls: list[str]) -> frozenset[str]:
+    """剧照组的链接签名，不区分顺序与协议，仅用于判重"""
+    return frozenset(key for url in urls if (key := _extrafanart_group_key(url)))
+
+
+async def _download_extrafanart_group(urls: list[str], folder_path: Path) -> tuple[int, int]:
+    """下载一组剧照，返回 (成功数, 总数)"""
+    task_list: list[tuple[str, Path, Path, str]] = []
+    for index, url in enumerate(urls, 1):
+        name = f"fanart{index}.jpg"
+        task_list.append((url, folder_path / name, folder_path, name))
+
+    # 使用异步并发执行下载任务
+    results = await asyncio.gather(*(download_extrafanart_task(task) for task in task_list), return_exceptions=True)
+    return sum(1 for result in results if result is True), len(task_list)
+
+
+async def extrafanart_download(
+    extrafanart: list[str],
+    extrafanart_from: str,
+    folder_new_path: Path,
+    candidate_groups: list[tuple[str, list[str]]] | None = None,
+    fallback_groups: AsyncIterator[tuple[str, list[str]]] | None = None,
+) -> bool | None:
+    """
+    下载剧照
+
+    Args:
+        extrafanart: 主来源的剧照 URL 列表
+        extrafanart_from: 主来源网站
+        folder_new_path: 影片输出目录
+        candidate_groups: 刮削阶段从已请求站点收集到的剧照候选（按剧照优先级排序）
+        fallback_groups: 候选全部失败后才按需补爬的来源生成器，未被迭代时不会发起请求
+    """
     start_time = time.time()
     download_files = manager.config.download_files
     keep_files = manager.config.keep_files
@@ -1247,7 +1431,7 @@ async def extrafanart_download(extrafanart: list[str], extrafanart_from: str, fo
 
     # 本地存在 extrafanart_folder，且勾选保留旧文件时，不下载
     if extrafanart_policy.should_keep and await aiofiles.os.path.exists(extrafanart_folder_path):
-        LogBuffer.log().write(f"\n 🍀 Extrafanart done! (old)({get_used_time(start_time)}s) ")
+        LogBuffer.log().write(f"\n ✅ 剧照完成 沿用本地  {seconds(get_used_time(start_time))} ")
         return True
 
     # 如果 extrafanart 不下载
@@ -1265,40 +1449,78 @@ async def extrafanart_download(extrafanart: list[str], extrafanart_from: str, fo
         else:
             await aiofiles.os.makedirs(extrafanart_folder_path_temp)
 
-        extrafanart_count = 0
-        extrafanart_count_succ = 0
-        task_list = []
-        for extrafanart_url in extrafanart_list:
-            extrafanart_count += 1
-            extrafanart_name = "fanart" + str(extrafanart_count) + ".jpg"
-            extrafanart_file_path = extrafanart_folder_path_temp / extrafanart_name
-            task_list.append((extrafanart_url, extrafanart_file_path, extrafanart_folder_path_temp, extrafanart_name))
+        # 主来源优先，其余候选按剧照优先级追加
+        groups: list[tuple[str, list[str]]] = [(extrafanart_from, list(extrafanart_list))]
+        for source, urls in candidate_groups or []:
+            if urls and source != extrafanart_from:
+                groups.append((source, list(urls)))
 
-        # 使用异步并发执行下载任务
-        tasks = [download_extrafanart_task(task) for task in task_list]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        async def iter_groups() -> AsyncIterator[tuple[str, list[str]]]:
+            for group in groups:
+                yield group
+            if fallback_groups is not None:
+                async for group in fallback_groups:
+                    yield group
 
-        for res in results:
-            if res is True:
-                extrafanart_count_succ += 1
-        if extrafanart_count_succ == extrafanart_count:
-            if extrafanart_folder_path_temp != extrafanart_folder_path:
-                await to_thread(shutil.rmtree, extrafanart_folder_path)
-                await aiofiles.os.rename(extrafanart_folder_path_temp, extrafanart_folder_path)
-            LogBuffer.log().write(
-                f"\n 🍀 ExtraFanart done! ({extrafanart_from} {extrafanart_count_succ}/{extrafanart_count})({get_used_time(start_time)}s)"
+        tried_sources: list[str] = []
+        tried_signatures: set[frozenset[str]] = set()
+        status = "failed"
+        async for source, urls in iter_groups():
+            # 过滤空链接，避免无效地址把整组判定为“部分失败”
+            urls = [url for url in urls if _extrafanart_group_key(url)]
+            signature = _extrafanart_group_signature(urls)
+            if not signature:
+                continue
+            if signature in tried_signatures:
+                # 不同站点常引用同一组剧照，链接完全相同时没必要再试一次
+                LogBuffer.log().write(f"\n ⏭ 剧照跳过相同链接来源: {source}")
+                continue
+            tried_signatures.add(signature)
+            tried_sources.append(source)
+
+            # 每组使用独立的临时目录，避免上一组失败时的残留文件混入
+            if await aiofiles.os.path.exists(extrafanart_folder_path_temp):
+                await to_thread(shutil.rmtree, extrafanart_folder_path_temp, ignore_errors=True)
+            await aiofiles.os.makedirs(extrafanart_folder_path_temp)
+
+            extrafanart_count_succ, extrafanart_count = await _download_extrafanart_group(
+                urls, extrafanart_folder_path_temp
             )
-            return True
-        else:
-            LogBuffer.log().write(
-                f"\n 🟠 ExtraFanart download failed! ({extrafanart_from} {extrafanart_count_succ}/{extrafanart_count})({get_used_time(start_time)}s)"
-            )
+            tried_info = f"{'->'.join(tried_sources)} {extrafanart_count_succ}/{extrafanart_count}"
+
+            if extrafanart_count_succ == extrafanart_count:
+                if extrafanart_folder_path_temp != extrafanart_folder_path:
+                    if await aiofiles.os.path.exists(extrafanart_folder_path):
+                        await to_thread(shutil.rmtree, extrafanart_folder_path)
+                    await aiofiles.os.rename(extrafanart_folder_path_temp, extrafanart_folder_path)
+                LogBuffer.log().write(f"\n ✅ 剧照完成 {tried_info}  {seconds(get_used_time(start_time))}")
+                return True
+
+            LogBuffer.log().write(f"\n ⚠️ 剧照下载失败 {tried_info}  {seconds(get_used_time(start_time))}")
+            if extrafanart_count_succ > 0:
+                # 部分成功时保持原有语义，不再继续回退
+                status = "incomplete"
+                break
+            # 整批失败，清理残留后继续尝试下一个候选来源
+            await to_thread(shutil.rmtree, extrafanart_folder_path_temp, ignore_errors=True)
+
+        if status == "incomplete":
             if extrafanart_folder_path_temp != extrafanart_folder_path:
-                await to_thread(shutil.rmtree, extrafanart_folder_path_temp)
+                await to_thread(shutil.rmtree, extrafanart_folder_path_temp, ignore_errors=True)
             else:
-                LogBuffer.log().write(f"\n 🍀 ExtraFanart done! (incomplete)({get_used_time(start_time)}s)")
+                LogBuffer.log().write(f"\n ✅ 剧照完成 不完整  {seconds(get_used_time(start_time))}")
                 return False
-        LogBuffer.log().write("\n 🟠 ExtraFanart download failed! 将继续使用之前的本地文件！")
+        elif status == "failed":
+            LogBuffer.log().write(
+                f"\n ⚠️ ExtraFanart download failed! 已尝试 {'->'.join(tried_sources)}，均无可用剧照！"
+            )
+            if extrafanart_folder_path_temp == extrafanart_folder_path:
+                # 没有旧目录可回退，清掉本轮残留后按失败处理
+                if await aiofiles.os.path.exists(extrafanart_folder_path):
+                    await to_thread(shutil.rmtree, extrafanart_folder_path, ignore_errors=True)
+                return False
+            await to_thread(shutil.rmtree, extrafanart_folder_path_temp, ignore_errors=True)
+        LogBuffer.log().write("\n ⚠️ 剧照下载失败，将沿用之前的本地文件")
     if await aiofiles.os.path.exists(extrafanart_folder_path):  # 使用旧文件
-        LogBuffer.log().write(f"\n 🍀 ExtraFanart done! (old)({get_used_time(start_time)}s)")
+        LogBuffer.log().write(f"\n ✅ 剧照完成 沿用本地  {seconds(get_used_time(start_time))}")
         return True

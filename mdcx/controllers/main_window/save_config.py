@@ -27,6 +27,7 @@ from mdcx.config.enums import (
     Switch,
     TagInclude,
     Translator,
+    UpscaleTarget,
     Website,
 )
 from mdcx.config.extend import get_movie_path_setting
@@ -208,6 +209,7 @@ def save_config(self: "MyMAinWindow"):
         (self.Ui.checkBox_tag_publisher, TagInclude.PUBLISHER),
         (self.Ui.checkBox_tag_cnword, TagInclude.CNWORD),
         (self.Ui.checkBox_tag_mosaic, TagInclude.MOSAIC),
+        (self.Ui.checkBox_tag_ltx, TagInclude.LTX_CRACK),
         (self.Ui.checkBox_tag_definition, TagInclude.DEFINITION),
     )
 
@@ -366,6 +368,7 @@ def save_config(self: "MyMAinWindow"):
     # 文件操作设置
     manager.config.success_file_move = self.Ui.radioButton_succ_move_on.isChecked()
     manager.config.failed_file_move = self.Ui.radioButton_fail_move_on.isChecked()
+    manager.config.skip_failed_files = self.Ui.checkBox_skip_failed_files.isChecked()
     manager.config.success_file_rename = self.Ui.radioButton_succ_rename_on.isChecked()
     manager.config.del_empty_folder = self.Ui.radioButton_del_empty_folder_on.isChecked()
     manager.config.show_poster = self.Ui.checkBox_cover.isChecked()
@@ -517,6 +520,7 @@ def save_config(self: "MyMAinWindow"):
     manager.config.gfriends_github = HttpUrl(gfriends_github)
     manager.config.info_database_path = self.Ui.lineEdit_actor_db_path.text()  # 信息数据库
     manager.config.use_database = self.Ui.checkBox_actor_db.isChecked()
+    manager.config.tmdb_api_key = self.Ui.lineEdit_tmdb_api_key.text().strip()
     if manager.config.use_database:
         ActressDB.init_db()
 
@@ -530,7 +534,10 @@ def save_config(self: "MyMAinWindow"):
         (self.Ui.radioButton_actor_info_all, EmbyAction.ACTOR_INFO_ALL), default=EmbyAction.ACTOR_INFO_MISS
     )
     actor_photo_source = get_radio_buttons(
-        (self.Ui.radioButton_actor_photo_net, EmbyAction.ACTOR_PHOTO_NET), default=EmbyAction.ACTOR_PHOTO_LOCAL
+        (self.Ui.radioButton_actor_photo_net, EmbyAction.ACTOR_PHOTO_NET),
+        (self.Ui.radioButton_actor_photo_local, EmbyAction.ACTOR_PHOTO_LOCAL),
+        (self.Ui.radioButton_actor_photo_local_net, EmbyAction.ACTOR_PHOTO_LOCAL_NET),
+        default=EmbyAction.ACTOR_PHOTO_LOCAL,
     )
     actor_photo_mode = get_radio_buttons(
         (self.Ui.radioButton_actor_photo_all, EmbyAction.ACTOR_PHOTO_ALL), default=EmbyAction.ACTOR_PHOTO_MISS
@@ -547,6 +554,8 @@ def save_config(self: "MyMAinWindow"):
             (self.Ui.checkBox_actor_photo_ne_new, EmbyAction.GRAPHIS_NEW),
             (self.Ui.checkBox_actor_photo_auto, EmbyAction.ACTOR_PHOTO_AUTO),
             (self.Ui.checkBox_actor_pic_replace, EmbyAction.ACTOR_REPLACE),
+            (self.Ui.checkBox_actor_photo_ne_ai_fix, EmbyAction.ACTOR_PHOTO_AI_FIX),
+            (self.Ui.checkBox_actor_photo_cdn, EmbyAction.ACTOR_PHOTO_CDN),
         )
     )
 
@@ -612,6 +621,14 @@ def save_config(self: "MyMAinWindow"):
     )
     # endregion
 
+    # region upscale
+    manager.config.upscale_enabled = self.Ui.checkBox_upscale_enabled.isChecked()
+    manager.config.upscale_targets = get_checkboxes(
+        (self.Ui.checkBox_upscale_poster, UpscaleTarget.POSTER),
+        (self.Ui.checkBox_upscale_thumb, UpscaleTarget.THUMB),
+    )
+    # endregion
+
     # region network
     manager.config.use_proxy = self.Ui.checkBox_use_proxy.isChecked()
     proxy = self.Ui.lineEdit_proxy.text()  # 代理地址
@@ -634,6 +651,7 @@ def save_config(self: "MyMAinWindow"):
     manager.config.javdb = self.Ui.plainTextEdit_cookie_javdb.toPlainText()  # javdb cookie
     manager.config.fc2ppvdb = self.Ui.plainTextEdit_cookie_fc2ppvdb.toPlainText()  # fc2ppvdb cookie
     manager.config.javbus = self.Ui.plainTextEdit_cookie_javbus.toPlainText()  # javbus cookie
+    manager.config.avfan = self.Ui.plainTextEdit_cookie_avfan.toPlainText().strip()  # avfan cookie
     manager.config.theporndb_api_token = self.Ui.lineEdit_api_token_theporndb.text()  # api token
     if manager.config.javdb:
         manager.config.javdb = manager.config.javdb.replace("locale=en", "locale=zh")
@@ -657,7 +675,7 @@ def save_config(self: "MyMAinWindow"):
         manager.config.timed_interval = timedelta(minutes=30)  # 默认值
 
     # 开关汇总和其他设置
-    show_logs_value = not self.Ui.textBrowser_log_main_2.isHidden()
+    show_logs_value = not self.Ui.log_view_request.isHidden()
     switch_actions = get_checkboxes(
         (self.Ui.checkBox_auto_start, Switch.AUTO_START),
         (self.Ui.checkBox_auto_exit, Switch.AUTO_EXIT),

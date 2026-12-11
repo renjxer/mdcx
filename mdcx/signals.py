@@ -1,9 +1,17 @@
-import threading
-import time
 from typing import Literal
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from .models.log_hub import (
+    CHANNEL_MAIN,
+    CHANNEL_NET,
+    CHANNEL_REQUEST,
+    LEVEL_ERROR,
+    current_log_number,
+    current_task_progress,
+    log_hub,
+)
+from .models.log_style import milestone
 from .models.types import ShowData
 from .utils import singleton
 
@@ -11,9 +19,7 @@ from .utils import singleton
 @singleton
 class Signals(QObject):
     # region signal
-    log_text = pyqtSignal(str)
     scrape_info = pyqtSignal(str)
-    net_info = pyqtSignal(str)
     exec_set_main_info = pyqtSignal(ShowData)  # 主界面更新番号信息
     change_buttons_status = pyqtSignal()
     reset_buttons_status = pyqtSignal()
@@ -30,38 +36,61 @@ class Signals(QObject):
     # endregion
     def __init__(self):
         super().__init__()
-        self.log_lock = threading.Lock()
-        self.detail_log_list = []
+        # 刮削流程的停止标志; 日志写入不再受它影响, 否则停止过程中的关键日志会丢失
         self.stop = False
 
     def add_log(self, *text):
-        """打印日志到日志页下方详情框"""
-        if self.stop:
-            return
-        try:
-            with self.log_lock:
-                self.detail_log_list.append(f" ⏰ {time.strftime('%H:%M:%S', time.localtime())} {' '.join(text)}")
-        except Exception:
-            pass
+        """记录一条网络请求明细, 显示在「请求日志」面板。
 
-    def get_log(self):
-        with self.log_lock:
-            text = "\n".join(self.detail_log_list)
-            self.detail_log_list = []
-        return text
+        请求日志本身只有 URL, 来源番号取自当前刮削任务的上下文
+        (见 :func:`mdcx.models.log_hub.set_log_number`); 不在任务内时退回按内容提取。
+        """
+        if not text:
+            return
+        log_hub.write(CHANNEL_REQUEST, " ".join(str(item) for item in text), source=current_log_number() or None)
 
     def show_traceback_log(self, text):
-        print(text)
-        self.add_log(text)
+        """异常堆栈专用入口: 整块强制标记为错误级别。
 
-    def show_log_text(self, text):
-        self.log_text.emit(text)
+        普通业务日志请用 :meth:`show_log_text`, 级别会按内容推断。
+        历史上这里有大量误用 (「🔎 遍历待刮削目录」「🎉 全部完成」等都被标成红色),
+        已清理, 并由 tests/test_log_levels.py 守着不再回退。
+        """
+        print(text)
+        log_hub.write(CHANNEL_MAIN, text, level=LEVEL_ERROR, source=current_log_number() or None)
+
+    def show_log_text(self, text, default_level=None):
+        """业务日志的统一入口, 显示在「刮削日志」面板。
+
+        保留原签名: 既有调用点无需改动, 级别与来源番号由 LogHub 按行推断;
+        刮削任务内优先用任务的番号上下文, 比从文本里猜更准。
+
+        ``default_level`` 用于整块写入时给「没有明确图标」的行定默认级别。
+        单文件详情块传 ``LEVEL_DEBUG``, 块内的失败行仍按 ``❌`` 判为 ERROR。
+        """
+        log_hub.write(CHANNEL_MAIN, text, source=current_log_number() or None, default_level=default_level)
+
+    def show_milestone(self, icon: str, stage: str, detail: str = "") -> None:
+        """输出一条任务里程碑, 形如 ``🕷 [12/50] ABP-123 抓取完成 1.2s``。
+
+        与 :meth:`show_log_text` 的区别: 自动补上「序号/总数 + 番号 + 阶段」前缀。
+        并发刮削时多个任务的行会交错, 每行自带完整上下文才读得懂, 因此里程碑
+        统一走这个入口, 不要在调用点手拼前缀。
+
+        序号与番号取自当前任务上下文 (见 :func:`mdcx.models.log_hub.set_task_progress`
+        与 :func:`mdcx.models.log_hub.set_log_number`); 不在任务内时前缀退化为空。
+        """
+        seq, total = current_task_progress()
+        number = current_log_number()
+        text = milestone(icon, seq, total, number, stage, detail)
+        log_hub.write(CHANNEL_MAIN, text, source=number or None)
 
     def show_scrape_info(self, before_info=""):
         self.scrape_info.emit(before_info)
 
     def show_net_info(self, text):
-        self.net_info.emit(text)
+        """网络连通性检测日志, 显示在「网络检测」面板。"""
+        log_hub.write(CHANNEL_NET, text)
 
     def set_main_info(self, show_data=None):
         if show_data is None:

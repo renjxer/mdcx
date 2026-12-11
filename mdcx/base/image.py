@@ -12,6 +12,7 @@ from ..config.manager import manager
 from ..config.resource_policy import resource_policy
 from ..config.resources import resources
 from ..models.log_buffer import LogBuffer
+from ..models.log_style import ICON_NOTE, seconds
 from ..signals import signal
 from ..utils import get_used_time
 from ..utils.file import check_pic_async, move_file_async
@@ -40,7 +41,7 @@ async def extrafanart_copy2(folder_path: Path):
 
     # 如果保留，并且存在，返回
     if extrafanart_copy_policy.should_keep and await aiofiles.os.path.exists(extrafanart_copy_path):
-        LogBuffer.log().write(f"\n 🍀 Extrafanart_copy done! (old)({get_used_time(start_time)}s) ")
+        LogBuffer.log().write(f"\n ✅ Extrafanart_copy done! 沿用本地  {seconds(get_used_time(start_time))} ")
         return
 
     # 如果不下载，返回
@@ -60,7 +61,7 @@ async def extrafanart_copy2(folder_path: Path):
         file_path = extrafanart_copy_path / each
         file_new_path = extrafanart_copy_path / file_new_name
         await move_file_async(file_path, file_new_path)
-    LogBuffer.log().write(f"\n 🍀 ExtraFanart_copy done! (copy extrafanart)({get_used_time(start_time)}s)")
+    LogBuffer.log().write(f"\n ✅ 剧照副本完成 复制剧照  {seconds(get_used_time(start_time))}")
 
 
 async def extrafanart_extras_copy(folder_path: Path):
@@ -86,7 +87,7 @@ async def extrafanart_extras_copy(folder_path: Path):
         file_path = extrafanart_extra_path / each
         file_new_path = extrafanart_extra_path / file_new_name
         await move_file_async(file_path, file_new_path)
-    LogBuffer.log().write(f"\n 🍀 Extrafanart_extras done! (copy extrafanart)({get_used_time(start_time)}s)")
+    LogBuffer.log().write(f"\n ✅ 剧照 extras 完成 复制剧照  {seconds(get_used_time(start_time))}")
     return True
 
 
@@ -105,6 +106,8 @@ async def _add_to_pic(pic_path: Path, img_pic: Image.Image, mark_size: int, coun
         mark_pic_path = resources.icon_youma_path
     elif mark_name == "破解":
         mark_pic_path = resources.icon_umr_path
+    elif mark_name == "LTX":
+        mark_pic_path = resources.icon_ltx_path
     elif mark_name == "流出":
         mark_pic_path = resources.icon_leak_path
     elif mark_name == "无码":
@@ -118,7 +121,7 @@ async def _add_to_pic(pic_path: Path, img_pic: Image.Image, mark_size: int, coun
             scroll_width = int(scroll_high * img_subt.width / img_subt.height)
             img_subt = img_subt.resize((scroll_width, scroll_high), resample=Image.Resampling.LANCZOS)
         except Exception:
-            signal.show_log_text(f"{traceback.format_exc()}\n Open Pic: {mark_pic_path}")
+            signal.show_log_text(f"{traceback.format_exc()}\n 图片: {mark_pic_path}")
             print(traceback.format_exc())
             return
         r, g, b, a = img_subt.split()  # 获取颜色通道, 保持png的透明性
@@ -161,14 +164,14 @@ async def _add_to_pic(pic_path: Path, img_pic: Image.Image, mark_size: int, coun
         try:  # 图片如果下载不完整时，这里会崩溃，跳过
             img_pic.paste(img_subt, mark_postion, mask=a)
         except Exception:
-            signal.show_log_text(traceback.format_exc())
+            signal.show_traceback_log(traceback.format_exc())
         img_pic = img_pic.convert("RGB")
         temp_pic_path = pic_path.with_suffix(".[MARK].jpg")
         try:
             img_pic.load()
             img_pic.save(temp_pic_path, quality=95, subsampling=0)
         except Exception:
-            signal.show_log_text(traceback.format_exc())
+            signal.show_traceback_log(traceback.format_exc())
         img_subt.close()
         if await check_pic_async(temp_pic_path):
             await move_file_async(temp_pic_path, pic_path)
@@ -185,7 +188,7 @@ async def add_mark_thread(pic_path: Path, mark_list: list[str]):
     try:
         img_pic = Image.open(pic_path)
     except Exception:
-        signal.show_log_text(f"{traceback.format_exc()}\n Open Pic: {pic_path}")
+        signal.show_log_text(f"{traceback.format_exc()}\n 图片: {pic_path}")
         return
 
     if mark_fixed == "corner":
@@ -223,12 +226,13 @@ async def add_mark_thread(pic_path: Path, mark_list: list[str]):
 
 
 async def add_del_extrafanart_copy(mode: str) -> None:
-    signal.show_log_text(f"Start {mode} extrafanart copy! \n")
+    action = "添加" if mode == "add" else "删除"
+    signal.show_log_text(f"{ICON_NOTE} 开始{action}剧照副本")
 
     path_settings = get_movie_path_setting()
     movie_path = path_settings.movie_path
     extrafanart_folder = path_settings.extrafanart_folder
-    signal.show_log_text(f" 🖥 Movie path: {movie_path} \n 🔎 Checking all videos, Please wait...")
+    signal.show_log_text(f" 📁 影片目录: {movie_path}\n 🔎 正在扫描所有视频，请稍候…")
     movie_type = manager.config.media_type
     movie_list = await movie_lists([], movie_type, movie_path)  # 获取所有需要刮削的影片列表
 
@@ -250,15 +254,14 @@ async def add_del_extrafanart_copy(mode: str) -> None:
         if mode == "add":
             if not await aiofiles.os.path.exists(extrafanart_copy_folder_path):
                 shutil.copytree(extrafanart_folder_path, extrafanart_copy_folder_path)
-                signal.show_log_text(f" {count} new copy: \n  {extrafanart_copy_folder_path}")
+                signal.show_log_text(f" {count} 新增副本\n  {extrafanart_copy_folder_path}")
                 new_count += 1
             else:
-                signal.show_log_text(f" {count} old copy: \n  {extrafanart_copy_folder_path}")
+                signal.show_log_text(f" {count} 已存在副本\n  {extrafanart_copy_folder_path}")
         else:
             if await aiofiles.os.path.exists(extrafanart_copy_folder_path):
                 shutil.rmtree(extrafanart_copy_folder_path, ignore_errors=True)
-                signal.show_log_text(f" {count} del copy: \n  {extrafanart_copy_folder_path}")
+                signal.show_log_text(f" {count} 删除副本\n  {extrafanart_copy_folder_path}")
                 new_count += 1
 
-    signal.show_log_text(f"\nDone! \n Total: {total_count}  {mode} copy: {new_count} ")
-    signal.show_log_text("================================================================================")
+    signal.show_log_text(f" ✅ 完成: 共 {total_count} 个目录，{action} {new_count} 个")

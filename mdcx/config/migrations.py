@@ -1,9 +1,9 @@
 import re
 from typing import Any
 
-from .enums import DownloadableFile, HDPicSource, Website
+from .enums import DownloadableFile, EmbyAction, HDPicSource, UpscaleTarget, Website
 
-CURRENT_CONFIG_VERSION = 2
+CURRENT_CONFIG_VERSION = 4
 
 
 def _str_to_list(v: str | list[Any] | None, sep: str = ",", unique: bool = True) -> list[str]:
@@ -62,6 +62,50 @@ def _migrate_removed_hd_pic_sources(data: dict[str, Any]) -> None:
     else:
         return
     data["download_hd_pics"] = [item for item in items if str(_enum_value(item)) in valid_values]
+
+
+def _migrate_emby_actor_photo_options(data: dict[str, Any]) -> None:
+    """v3: 新增「使用 AI 优化头像」开关。
+
+    老配置里没有这个概念, 而当时的实际行为一直是用仓库的 AI 优化图, 所以补上这个值保持
+    原行为。只在旧版本配置上补一次 —— 否则用户主动取消勾选后, 每次加载又会被强行加回去。
+    """
+    version = data.get("config_version")
+    if not isinstance(version, int) or version >= 3:
+        return
+    emby_on = data.get("emby_on")
+    if not isinstance(emby_on, list):
+        return
+    if EmbyAction.ACTOR_PHOTO_AI_FIX.value not in {str(_enum_value(item)) for item in emby_on}:
+        emby_on.append(EmbyAction.ACTOR_PHOTO_AI_FIX.value)
+
+
+def _migrate_tmdb_actor_info(data: dict[str, Any]) -> None:
+    """v4: 增加可选的 TMDb 演员信息补充 API 密钥。"""
+    api_key = data.get("tmdb_api_key", "")
+    data["tmdb_api_key"] = api_key.strip() if isinstance(api_key, str) else ""
+
+
+def _migrate_upscale_options(data: dict[str, Any]) -> None:
+    """超分改为内部固定策略，只保留开关与作用范围。
+
+    旧版本暴露过倍数、触发条件、大小/高度阈值，普通用户无法判断该怎么填，
+    改成内部按画质最优固定后这些字段全部失效，统一在这里删除，避免保存时又写回配置。
+    同时过滤掉已废弃的 fanart 目标。
+    """
+    for key in ("upscale_scale", "upscale_trigger", "upscale_max_kb", "upscale_max_height"):
+        data.pop(key, None)
+
+    targets = data.get("upscale_targets")
+    if isinstance(targets, str):
+        items: list[Any] = _str_to_list(targets, ",")
+    elif isinstance(targets, list | set):
+        items = list(targets)
+    else:
+        return
+    valid = {UpscaleTarget.POSTER.value, UpscaleTarget.THUMB.value}
+    kept = [str(_enum_value(item)) for item in items if str(_enum_value(item)) in valid]
+    data["upscale_targets"] = list(dict.fromkeys(kept)) or [UpscaleTarget.POSTER.value]
 
 
 def _migrate_builtin_naming_templates(data: dict[str, Any]) -> None:
@@ -140,8 +184,11 @@ def migrate_config_data(data: dict[str, Any]) -> list[str]:
 
     data.pop("google_used", None)
     data.pop("google_exclude", None)
+    _migrate_emby_actor_photo_options(data)
+    _migrate_tmdb_actor_info(data)
     _migrate_builtin_naming_templates(data)
     _migrate_removed_hd_pic_sources(data)
+    _migrate_upscale_options(data)
 
     if _is_removed_airav_site(data.get("website_single")):
         data["website_single"] = Website.AIRAV_CC.value
