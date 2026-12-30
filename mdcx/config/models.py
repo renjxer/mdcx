@@ -169,6 +169,8 @@ DEFAULT_FIELD_SITE_PRIORITY = [
     Website.AVFAN,
     Website.JAVARCHIVE,
     Website.LIBREDMM,
+    Website.AVWIKIDB,
+    Website.R18DEV,
 ]
 
 
@@ -352,6 +354,7 @@ class Config(BaseModel):
     )
     amazon_skip_poster_size_precheck: bool = Field(default=False, title="跳过前置 Poster 大小校验")
     amazon_strict_pic_verify: bool = Field(default=False, title="严格校验 Amazon 图片")
+    amazon_jubei_search: bool = Field(default=False, title="启用 Jubei 辅助搜索 Amazon（需日本节点）")
     scrape_like: Literal["info", "speed", "single"] = Field(default="info", title="刮削模式")  # speed, info, single
     field_priority_try_all_images: bool = Field(default=False, title="字段优先时尝试所有图片")
     # endregion
@@ -387,6 +390,8 @@ class Config(BaseModel):
             Website.AVFAN,
             Website.JAVARCHIVE,
             Website.LIBREDMM,
+            Website.AVWIKIDB,
+            Website.R18DEV,
         ],
         title="有码网站源",
     )
@@ -411,6 +416,7 @@ class Config(BaseModel):
             Website.DMM,
             Website.AVBASE,
             Website.MMTV,
+            Website.AVWIKIDB,
         ],
         title="素人网站源",
     )
@@ -705,6 +711,8 @@ class Config(BaseModel):
         title="功能开关",
     )
     timed_interval: timedelta = Field(default=timedelta(minutes=30), title="定时器间隔")
+    # 目录监控：检测到合格新增文件后，静默等待该秒数仍无新变化才自动开始一轮刮削
+    monitor_wait_seconds: int = Field(default=60, title="目录监控等待时间（秒）")
     rest_count: int = Field(default=20, title="休息计数")
     rest_time: timedelta = Field(default=timedelta(), title="休息时间")
     # statement: int = Field(default=3, title="声明")

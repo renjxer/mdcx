@@ -3,7 +3,7 @@ import json
 import random
 import re
 from typing import Any, override
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, unquote, urljoin
 
 from parsel import Selector
 
@@ -16,6 +16,28 @@ from ..signals import signal
 from .base import BaseCrawler, CralwerException, CrawlerData
 
 SEARCH_FIRST_RESULT_ID_XPATH = "/html/body/div/div/main/div/div[2]/div[2]/div/div/div[1]/div[1]/div[1]/div"
+WORK_RESULT_ID_PATTERN = re.compile(r"^[^\s/?#]+$")
+SEARCH_RESULT_HREF_PATTERN = re.compile(r"^/works/(?!date(?:/|$)|recent(?:/|$))[^/?#]+$")
+
+
+def _number_key(value: str) -> str:
+    return re.sub(r"[^0-9A-Za-z]", "", str(value or "")).upper()
+
+
+def number_matches_work(number: str, work_id: str) -> bool:
+    """校验 avbase 的 work_id 是否与输入番号一致（忽略分隔符；兼容 259LUXU-1111 ↔ LUXU-1111）."""
+    target = _number_key(number)
+    work = _number_key(work_id)
+    if not target or not work:
+        return False
+    if target == work:
+        return True
+    # 三位数字前缀的番号（如 259LUXU-1111）与去掉前缀的 work_id（LUXU-1111）视为同一作品，
+    # 两个方向都要兼容，站点不同页面可能返回带前缀或不带前缀的写法
+    prefix_pattern = r"\d{3}[A-Z]{2,}\d+"
+    if re.fullmatch(prefix_pattern, target) and target[3:] == work:
+        return True
+    return bool(re.fullmatch(prefix_pattern, work) and work[3:] == target)
 
 
 class AvbaseCrawler(BaseCrawler):
@@ -40,38 +62,108 @@ class AvbaseCrawler(BaseCrawler):
             raise CralwerException("番号为空")
         return f"{self.base_url}/works?q={quote(number)}"
 
+    @staticmethod
+    def _load_next_data(html: Selector) -> dict[str, Any]:
+        next_data_text = html.xpath('//script[@id="__NEXT_DATA__"]/text()').get(default="")
+        if not next_data_text:
+            raise CralwerException("详情页缺少 __NEXT_DATA__")
+        try:
+            next_data = json.loads(next_data_text)
+        except json.JSONDecodeError as error:
+            raise CralwerException(f"__NEXT_DATA__ 解析失败: {error}") from error
+        if not isinstance(next_data, dict):
+            raise CralwerException("__NEXT_DATA__ 格式无效")
+        return next_data
+
+    def _work_detail_url(self, result_id: str) -> str:
+        return f"{self.base_url}/works/{quote(result_id, safe=':')}"
+
+    @staticmethod
+    def _result_id_matches_number(number: str, result_id: str) -> bool:
+        """校验搜索结果 ID（可能是 prefix:work_id）里的 work_id 是否与输入番号一致."""
+        work_id = result_id.rsplit(":", 1)[-1]
+        return number_matches_work(number, work_id)
+
     @override
     async def _parse_search_page(self, ctx, html: Selector, search_url: str) -> list[str] | str | None:
+        number = str(ctx.input.number or "").strip()
+
+        # 优先读取嵌入式数据里的搜索结果，并且只采纳 work_id 与输入番号一致的作品。
+        # avbase 的搜索是模糊检索，盲取第一条会把 "03-08" 配到 ten1-3-8、"02-25" 配到 HNDB-203。
+        try:
+            next_data = self._load_next_data(html)
+        except CralwerException:
+            next_data = {}
+        works = ((next_data.get("props") or {}).get("pageProps") or {}).get("works") or []
+        returned_ids: list[str] = []
+        first_valid_url: str | None = None
+        for work in works:
+            if not isinstance(work, dict):
+                continue
+            work_id = str(work.get("work_id") or "").strip()
+            if not work_id:
+                continue
+            prefix = str(work.get("prefix") or "").strip()
+            result_id = f"{prefix}:{work_id}" if prefix else work_id
+            returned_ids.append(result_id)
+            if not WORK_RESULT_ID_PATTERN.fullmatch(result_id):
+                continue
+            detail_url = self._work_detail_url(result_id)
+            if first_valid_url is None:
+                first_valid_url = detail_url
+            if not number:
+                # 没有番号（底层直接复用解析器）时保持旧行为：取首个作品
+                ctx.debug(f"通过 __NEXT_DATA__ 命中首个结果 ID: {result_id}")
+                return [detail_url]
+            if number_matches_work(number, work_id):
+                ctx.debug(f"通过 __NEXT_DATA__ 命中番号匹配的结果 ID: {result_id}")
+                return [detail_url]
+        if not number and first_valid_url:
+            return [first_valid_url]
+
+        # 嵌入式搜索结果不匹配时仍尝试固定 XPath / 作品链接兜底，但候选同样要通过番号校验，
+        # 避免 __NEXT_DATA__.works 不完整时直接放弃可用结果，也避免回退到错误的第一个结果。
         first_result_id = html.xpath(f"normalize-space({SEARCH_FIRST_RESULT_ID_XPATH})").get(default="").strip()
-        if first_result_id and ":" in first_result_id:
-            detail_url = f"{self.base_url}/works/{first_result_id}"
+        if (
+            first_result_id
+            and WORK_RESULT_ID_PATTERN.fullmatch(first_result_id)
+            and (not number or self._result_id_matches_number(number, first_result_id))
+        ):
+            detail_url = self._work_detail_url(first_result_id)
             ctx.debug(f"通过固定 XPath 命中首个结果 ID: {first_result_id}")
             return [detail_url]
 
-        href = html.xpath(
-            '(//a[starts-with(@href, "/works/") and not(starts-with(@href, "/works/date"))])[1]/@href'
-        ).get(default="")
-        if href:
-            detail_url = urljoin(self.base_url, href)
+        # 最后回退到首个作品链接，排除导航里的 /works/recent 与 /works/date。
+        for href in html.xpath('//a[starts-with(@href, "/works/")]/@href').getall():
+            href_text = str(href).strip()
+            if not SEARCH_RESULT_HREF_PATTERN.fullmatch(href_text):
+                continue
+            result_id = unquote(href_text.rsplit("/", 1)[-1])
+            if number and not self._result_id_matches_number(number, result_id):
+                continue
+            detail_url = urljoin(self.base_url, href_text)
             ctx.debug(f"固定 XPath 未命中，回退到首个作品链接: {detail_url}")
             return [detail_url]
+
+        if number and returned_ids:
+            raise CralwerException(
+                f"搜索结果均与番号不匹配（输入 {number}，返回 {'、'.join(returned_ids[:3]) or '无'}）"
+            )
 
         return None
 
     @override
     async def _parse_detail_page(self, ctx, html: Selector, detail_url: str) -> CrawlerData | None:
-        next_data_text = html.xpath('//script[@id="__NEXT_DATA__"]/text()').get(default="")
-        if not next_data_text:
-            raise CralwerException("详情页缺少 __NEXT_DATA__")
-
-        try:
-            next_data = json.loads(next_data_text)
-        except json.JSONDecodeError as error:
-            raise CralwerException(f"__NEXT_DATA__ 解析失败: {error}") from error
+        next_data = self._load_next_data(html)
 
         work = ((next_data.get("props") or {}).get("pageProps") or {}).get("work") or {}
         if not work:
             raise CralwerException("详情页 __NEXT_DATA__ 中缺少 work 数据")
+
+        detail_work_id = str(work.get("work_id") or "").strip()
+        input_number = str(ctx.input.number or "").strip()
+        if detail_work_id and input_number and not number_matches_work(input_number, detail_work_id):
+            raise CralwerException(f"详情页番号与输入不一致（输入 {input_number}，返回 {detail_work_id}）")
 
         products = [product_item for product_item in (work.get("products") or []) if isinstance(product_item, dict)]
         product = self._pick_product(products)
@@ -95,10 +187,10 @@ class AvbaseCrawler(BaseCrawler):
         publisher = self._extract_nested_name(product, "label")
         series = self._extract_nested_name(product, "series")
 
-        thumb = self._to_absolute_url(product.get("image_url") or "")
+        thumb = self._to_absolute_url(product.get("image_url") or product.get("thumbnail_url") or "")
         poster = self._to_poster_url(thumb)
         extrafanart, extrafanart_product = self._collect_extrafanart(products, product)
-        trailer = self._to_absolute_url(product.get("trailer_url") or "")
+        trailer = self._to_absolute_url(product.get("sample_movie_url") or product.get("trailer_url") or "")
 
         if products:
             picked_product_id = str(product.get("product_id") or "")

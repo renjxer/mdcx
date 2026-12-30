@@ -1,7 +1,15 @@
 import json
 from pathlib import Path
 
-from mdcx.config.enums import DownloadableFile, EmbyAction, FixedScrapingType, HDPicSource, KeepableFile, Website
+from mdcx.config.enums import (
+    DownloadableFile,
+    EmbyAction,
+    FixedScrapingType,
+    HDPicSource,
+    KeepableFile,
+    Switch,
+    Website,
+)
 from mdcx.config.models import DEFAULT_FIELD_SITE_PRIORITY, Config
 from mdcx.config.resource_policy import resource_policy
 from mdcx.config.v1 import ConfigV1
@@ -157,6 +165,8 @@ def test_config_default_site_priorities_follow_current_frontend_defaults():
         Website.AVFAN,
         Website.JAVARCHIVE,
         Website.LIBREDMM,
+        Website.AVWIKIDB,
+        Website.R18DEV,
     ]
     assert config.website_wuma == [
         Website.MISSAV,
@@ -175,6 +185,7 @@ def test_config_default_site_priorities_follow_current_frontend_defaults():
         Website.DMM,
         Website.AVBASE,
         Website.MMTV,
+        Website.AVWIKIDB,
     ]
     assert config.website_fc2 == [Website.FC2, Website.MMTV, Website.FC2HUB, Website.FC2CLUB, Website.JAVARCHIVE]
     assert config.website_oumei == [Website.THEPORNDB]
@@ -198,6 +209,8 @@ def test_config_default_site_priorities_follow_current_frontend_defaults():
         Website.AVFAN,
         Website.JAVARCHIVE,
         Website.LIBREDMM,
+        Website.AVWIKIDB,
+        Website.R18DEV,
     ]
     assert config.get_type_field_config(FixedScrapingType.FC2, CrawlerResultFields.TITLE).site_prority == [
         Website.MMTV,
@@ -240,6 +253,16 @@ def test_old_config_gets_default_amazon_strict_pic_verify():
     assert config.amazon_skip_poster_size_precheck is False
     assert config.amazon_strict_pic_verify is False
     assert config.field_priority_try_all_images is False
+
+
+def test_old_config_gets_default_amazon_jubei_search():
+    """jubei 辅助搜索默认关闭：旧配置缺少该字段时按 False 加载。"""
+    data = {"config_version": 1}
+
+    Config.update(data)
+    config = Config.model_validate(data)
+
+    assert config.amazon_jubei_search is False
 
 
 def test_old_config_gets_default_skip_failed_files():
@@ -297,6 +320,7 @@ def test_default_config_template_is_valid_json_and_matches_current_model():
     assert config.failed_output_folder == "D:\\Media\\Input\\failed"
     assert config.amazon_skip_poster_size_precheck is False
     assert config.amazon_strict_pic_verify is False
+    assert config.amazon_jubei_search is False
     assert config.field_priority_try_all_images is False
     assert config.website_youma == Config().website_youma
     assert config.get_field_config(CrawlerResultFields.TITLE).site_prority == DEFAULT_FIELD_SITE_PRIORITY
@@ -381,3 +405,23 @@ def test_tmdb_key_migration_trims_and_normalizes_invalid_values():
     invalid_data = {"config_version": 4, "tmdb_api_key": 123}
     Config.update(invalid_data)
     assert Config.model_validate(invalid_data).tmdb_api_key == ""
+
+
+def test_dir_monitor_config_defaults_and_switch():
+    """目录监控为附加配置: 旧配置缺少字段时取默认值, 开关默认关闭。"""
+    assert Config().monitor_wait_seconds == 60
+    assert Switch.DIR_MONITOR not in Config().switch_on
+    assert Switch.DIR_MONITOR.value == "dir_monitor"
+    assert Switch.DIR_MONITOR in Switch
+
+    data = {"config_version": 4, "switch_on": ["dir_monitor"], "monitor_wait_seconds": 45}
+    Config.update(data)
+    config = Config.model_validate(data)
+    assert Switch.DIR_MONITOR in config.switch_on
+    assert config.monitor_wait_seconds == 45
+
+    legacy = {"config_version": 4, "switch_on": ["remain_task"]}
+    Config.update(legacy)
+    legacy_config = Config.model_validate(legacy)
+    assert legacy_config.monitor_wait_seconds == 60
+    assert Switch.DIR_MONITOR not in legacy_config.switch_on

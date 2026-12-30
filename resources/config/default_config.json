@@ -142,6 +142,7 @@
   ],
   "amazon_skip_poster_size_precheck": false,
   "amazon_strict_pic_verify": false,
+  "amazon_jubei_search": false,
   "scrape_like": "info",
   "field_priority_try_all_images": false,
   "website_single": "fc2",
@@ -157,7 +158,9 @@
     "javrate",
     "avfan",
     "javarchive",
-    "libredmm"
+    "libredmm",
+    "avwikidb",
+    "r18dev"
   ],
   "website_wuma": [
     "missav",
@@ -175,7 +178,8 @@
     "jav321",
     "dmm",
     "avbase",
-    "7mmtv"
+    "7mmtv",
+    "avwikidb"
   ],
   "website_fc2": [
     "fc2",
@@ -222,7 +226,9 @@
         "javrate",
         "avfan",
         "javarchive",
-        "libredmm"
+        "libredmm",
+        "avwikidb",
+        "r18dev"
       ],
       "language": "zh_cn",
       "translate": true
@@ -252,7 +258,9 @@
         "javrate",
         "avfan",
         "javarchive",
-        "libredmm"
+        "libredmm",
+        "avwikidb",
+        "r18dev"
       ],
       "language": "undefined",
       "translate": true
@@ -282,7 +290,9 @@
         "javrate",
         "avfan",
         "javarchive",
-        "libredmm"
+        "libredmm",
+        "avwikidb",
+        "r18dev"
       ],
       "language": "zh_cn",
       "translate": true
@@ -312,7 +322,9 @@
         "javrate",
         "avfan",
         "javarchive",
-        "libredmm"
+        "libredmm",
+        "avwikidb",
+        "r18dev"
       ],
       "language": "undefined",
       "translate": true
@@ -342,7 +354,9 @@
         "javrate",
         "avfan",
         "javarchive",
-        "libredmm"
+        "libredmm",
+        "avwikidb",
+        "r18dev"
       ],
       "language": "zh_cn",
       "translate": true
@@ -372,7 +386,9 @@
         "javrate",
         "avfan",
         "javarchive",
-        "libredmm"
+        "libredmm",
+        "avwikidb",
+        "r18dev"
       ],
       "language": "zh_cn",
       "translate": true
@@ -402,7 +418,9 @@
         "javrate",
         "avfan",
         "javarchive",
-        "libredmm"
+        "libredmm",
+        "avwikidb",
+        "r18dev"
       ],
       "language": "zh_cn",
       "translate": true
@@ -432,7 +450,9 @@
         "javrate",
         "avfan",
         "javarchive",
-        "libredmm"
+        "libredmm",
+        "avwikidb",
+        "r18dev"
       ],
       "language": "zh_cn",
       "translate": true
@@ -462,7 +482,9 @@
         "javrate",
         "avfan",
         "javarchive",
-        "libredmm"
+        "libredmm",
+        "avwikidb",
+        "r18dev"
       ],
       "language": "zh_cn",
       "translate": true
@@ -492,7 +514,9 @@
         "javrate",
         "avfan",
         "javarchive",
-        "libredmm"
+        "libredmm",
+        "avwikidb",
+        "r18dev"
       ],
       "language": "zh_cn",
       "translate": true
@@ -522,7 +546,9 @@
         "javrate",
         "avfan",
         "javarchive",
-        "libredmm"
+        "libredmm",
+        "avwikidb",
+        "r18dev"
       ],
       "language": "zh_cn",
       "translate": true
@@ -552,7 +578,9 @@
         "javrate",
         "avfan",
         "javarchive",
-        "libredmm"
+        "libredmm",
+        "avwikidb",
+        "r18dev"
       ],
       "language": "undefined",
       "translate": true
@@ -582,7 +610,9 @@
         "javrate",
         "avfan",
         "javarchive",
-        "libredmm"
+        "libredmm",
+        "avwikidb",
+        "r18dev"
       ],
       "language": "undefined",
       "translate": true
@@ -612,7 +642,9 @@
         "javrate",
         "avfan",
         "javarchive",
-        "libredmm"
+        "libredmm",
+        "avwikidb",
+        "r18dev"
       ],
       "language": "undefined",
       "translate": true
@@ -642,7 +674,9 @@
         "javrate",
         "avfan",
         "javarchive",
-        "libredmm"
+        "libredmm",
+        "avwikidb",
+        "r18dev"
       ],
       "language": "undefined",
       "translate": true
@@ -672,7 +706,9 @@
         "javrate",
         "avfan",
         "javarchive",
-        "libredmm"
+        "libredmm",
+        "avwikidb",
+        "r18dev"
       ],
       "language": "undefined",
       "translate": true
@@ -702,7 +738,9 @@
         "javrate",
         "avfan",
         "javarchive",
-        "libredmm"
+        "libredmm",
+        "avwikidb",
+        "r18dev"
       ],
       "language": "undefined",
       "translate": true
@@ -732,7 +770,9 @@
         "javrate",
         "avfan",
         "javarchive",
-        "libredmm"
+        "libredmm",
+        "avwikidb",
+        "r18dev"
       ],
       "language": "undefined",
       "translate": true
@@ -762,7 +802,9 @@
         "javrate",
         "avfan",
         "javarchive",
-        "libredmm"
+        "libredmm",
+        "avwikidb",
+        "r18dev"
       ],
       "language": "undefined",
       "translate": true
@@ -797,6 +839,9 @@
       "custom_url": null
     },
     "libredmm": {
+      "custom_url": null
+    },
+    "avwikidb": {
       "custom_url": null
     }
   },
@@ -984,6 +1029,7 @@
     "hide_none"
   ],
   "timed_interval": "PT40M",
+  "monitor_wait_seconds": 60,
   "rest_count": 500,
   "rest_time": "PT20M",
   "tmdb_api_key": ""

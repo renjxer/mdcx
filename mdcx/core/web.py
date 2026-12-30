@@ -32,7 +32,7 @@ from ..config.resource_policy import resource_policy
 from ..manual import ManualConfig
 from ..models.flags import Flags
 from ..models.log_buffer import LogBuffer
-from ..models.log_style import ICON_WARN, image_from_label, seconds
+from ..models.log_style import ICON_SUCCESS, ICON_WARN, image_from_label, seconds
 from ..models.types import CrawlersResult, OtherInfo
 from ..signals import signal
 from ..utils import get_used_time, split_path
@@ -964,6 +964,40 @@ async def thumb_download(
                 LogBuffer.log().write(f"\n ⚠️ 缩略图下载失败 {cover_from}: {cover_url} ")
     else:
         LogBuffer.log().write("\n ⚠️ 缩略图地址为空 ")
+
+    # 缩略图候选全部失败时，用第一张剧照兜底，避免单张缩略图异常导致整条任务失败
+    if not thumb_path:
+        fallback_url = next(
+            (url for _source, urls in (result.extrafanart_list or []) for url in urls if url),
+            "",
+        )
+        if fallback_url:
+            fallback_path_temp = thumb_final_path
+            if await aiofiles.os.path.exists(thumb_final_path):
+                fallback_path_temp = thumb_final_path.with_suffix(".[DOWNLOAD].jpg")
+            if media_context is not None:
+                downloaded = await media_context.save_image(fallback_url, fallback_path_temp, folder_new_path)
+            else:
+                downloaded = await download_file_with_filepath(fallback_url, fallback_path_temp, folder_new_path)
+            if downloaded:
+                cover_size = await check_pic_async(fallback_path_temp)
+                if cover_size:
+                    if fallback_path_temp != thumb_final_path:
+                        await move_file_async(fallback_path_temp, thumb_final_path)
+                        await delete_file_async(fallback_path_temp)
+                    if cd_part:
+                        Flags.file_done_dic[result.number].update({"thumb": thumb_final_path})
+                    other.thumb_marked = False
+                    result.thumb_from = "剧照兜底"
+                    LogBuffer.log().write(
+                        f"\n {ICON_WARN} 缩略图不可用，已用剧照兜底  {seconds(get_used_time(start_time))} "
+                    )
+                    LogBuffer.log().write(
+                        f"\n {ICON_SUCCESS} 缩略图完成 {image_from_label(result.thumb_from)}  "
+                        f"{seconds(get_used_time(start_time))} "
+                    )
+                    other.thumb_path = thumb_final_path
+                    return True
 
     # 下载失败，本地有图
     if thumb_path:

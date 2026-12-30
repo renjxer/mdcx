@@ -6,6 +6,7 @@ from itertools import chain
 from typing import TYPE_CHECKING
 
 from ..config.enums import FixedScrapingType
+from ..config.manager import manager
 from ..config.models import Language, Website
 from ..gen.field_enums import CrawlerResultFields
 from ..manual import ManualConfig
@@ -16,6 +17,7 @@ from ..models.log_style import FieldTrace, render_field_sources, summarize_value
 from ..models.types import CrawlerInput, CrawlerResponse, CrawlerResult, CrawlersResult, CrawlTask
 from ..number import is_uncensored
 from ..utils.dataclass import update
+from ..utils.western import looks_like_western_path
 from .mosaic import is_guochan_mosaic, is_plain_uncensored_mosaic, normalize_mosaic
 
 if TYPE_CHECKING:
@@ -125,8 +127,10 @@ def classify_scrape_task(task_input: CrawlTask, config: "Config", use_fixed_type
             return ScrapeClassification(FixedScrapingType.AUTO, "auto")
         raise Exception(f"未识别的 FC2 番号: {file_number}")
 
-    if re.search(r"[^.]+\.\d{2}\.\d{2}\.\d{2}", file_number) or (
-        "欧美" in file_path_str and "东欧美" not in file_path_str
+    if (
+        re.search(r"[^.]+\.\d{2}\.\d{2}\.\d{2}", file_number)
+        or ("欧美" in file_path_str and "东欧美" not in file_path_str)
+        or looks_like_western_path(file_path, escape_strings=manager.computed.escape_string_list)
     ):
         return ScrapeClassification(FixedScrapingType.OUMEI, "auto", sites=config.website_oumei)
 
@@ -386,6 +390,7 @@ class FileScraper:
         failed: set[tuple[Website, Language]] = set()  # 记录失败的网站
         reduced = CrawlersResult.empty()
         req_info: list[str] = []  # 请求信息列表
+        fail_details: list[str] = []  # 所有来源失败时写入错误缓冲，避免静默失败
         # 字段来源改成结构化收集, 循环结束后统一渲染:
         # 历史上每个字段都重复打印优先级设置与分隔线, 19 个字段就是 19 遍噪音
         field_traces: list[FieldTrace] = []
@@ -448,10 +453,15 @@ class FileScraper:
                             all_res[(site, Language.UNDEFINED)] = web_data.data
                     except TimeoutError:
                         req_info.append(f"{site.value} 超时 ❌")
+                        fail_details.append(f"{site.value}(请求超时)")
                         failed.add(key)
                         continue
                     except Exception as e:
                         req_info.append(f"{site.value} 失败 ❌")
+                        reason = " ".join(str(e).split())
+                        if len(reason) > 180:
+                            reason = reason[:180] + "..."
+                        fail_details.append(f"{site.value}({reason or type(e).__name__})")
                         failed.add(key)
                         continue
 
@@ -502,9 +512,26 @@ class FileScraper:
                     break
             # 没有 break 说明所有来源都没有该字段: winner 为空即代表此语义, 无需额外记录
 
-        # 所有来源均失败
+        # 所有来源均失败: 把站点级原因写入错误缓冲，供界面与日志展示失败原因
         if len(all_res) == 0:
+            if fail_details:
+                LogBuffer.error().write("所有来源均无结果: " + "；".join(fail_details))
+            elif req_info:
+                LogBuffer.error().write("所有来源未返回有效数据: " + " → ".join(req_info))
             return None
+
+        # 站点返回的番号（配合巢状字段聚合结果，供 prefer_site_number 覆盖文件名番号）：
+        # 非 prefer 站点最终仍会沿用文件名番号，但这里保留原始值与来源供判断
+        for site in type_sites:
+            site_result = next(
+                (data for (key_site, _), data in all_res.items() if key_site == site and data.number),
+                None,
+            )
+            if site_result is not None:
+                reduced.number = site_result.number
+                reduced.base_number = getattr(site_result, "base_number", "")
+                reduced.field_sources[CrawlerResultFields.NUMBER] = site.value
+                break
 
         if use_type_field_config and hasattr(self.config, "get_type_field_config"):
             poster_priority_config = self.config.get_type_field_config(

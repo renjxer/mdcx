@@ -589,6 +589,7 @@ def load_config(self: "MyMAinWindow"):
         )
         self.Ui.checkBox_amazon_skip_poster_size_precheck.setChecked(manager.config.amazon_skip_poster_size_precheck)
         self.Ui.checkBox_amazon_strict_pic_verify.setChecked(manager.config.amazon_strict_pic_verify)
+        self.Ui.checkBox_amazon_jubei_search.setChecked(manager.config.amazon_jubei_search)
         self.update_amazon_strict_pic_verify_state()
         # endregion
 
@@ -971,6 +972,9 @@ def load_config(self: "MyMAinWindow"):
         # 换算（毫秒）
         timed_interval_convert = timed_interval.total_seconds() * 1000
         self.timer_scrape.stop()
+        # 目录监控等待时长（秒）
+        monitor_wait = max(5, min(3600, int(manager.config.monitor_wait_seconds)))
+        self.Ui.lineEdit_monitor_wait.setText(str(monitor_wait))
 
         # 显示字段刮削过程
         self.Ui.checkBox_show_web_log.setChecked(manager.config.show_web_log)
@@ -1020,6 +1024,7 @@ def load_config(self: "MyMAinWindow"):
             (self.Ui.checkBox_copy_netdisk_nfo, Switch.COPY_NETDISK_NFO),
             (self.Ui.checkBox_theporndb_hash, Switch.THEPORNDB_NO_HASH),
             (self.Ui.checkBox_sortmode_delpic, Switch.SORT_DEL),
+            (self.Ui.checkBox_dir_monitor, Switch.DIR_MONITOR),
         )
 
         # 定时刮削设置
@@ -1139,6 +1144,11 @@ def load_config(self: "MyMAinWindow"):
             # 主界面右上角显示提示信息
             movie_path_text = ";".join(str(path) for path in get_movie_path_setting().movie_paths)
             self.set_label_file_path.emit(f"🎈 当前刮削路径: \n {movie_path_text}")
+        except Exception:
+            signal_qt.show_traceback_log(traceback.format_exc())
+        try:
+            # 目录监控: 按开关启停, 已运行则保留(等待时长/目录变化由监控自身热感知)
+            self._refresh_dir_monitor()
         except Exception:
             signal_qt.show_traceback_log(traceback.format_exc())
     else:  # ini不存在，重新创建

@@ -22,7 +22,7 @@ from ..base.web import (
 )
 from ..config.manager import manager
 from ..models.log_buffer import LogBuffer
-from ..models.log_style import brief
+from ..models.log_style import ICON_WARN, brief
 
 
 @dataclass(slots=True)
@@ -71,10 +71,13 @@ class MediaResourceContext:
     def normalize_url(url: str) -> str:
         return normalize_media_url(url)
 
-    async def fetch_image(self, url: str) -> FetchedImage | None:
+    async def fetch_image(self, url: str, *, force_refresh: bool = False) -> FetchedImage | None:
         normalized_url = self.normalize_url(url)
         if not normalized_url:
             return None
+        if force_refresh:
+            self._images.pop(normalized_url, None)
+            self._image_sizes.pop((normalized_url, False), None)
         cached = self._images.get(normalized_url)
         if cached is not None:
             return cached
@@ -321,24 +324,36 @@ class MediaResourceContext:
             return None
 
     async def save_image(self, url: str, file_path: Path, folder_path: Path) -> bool:
-        image = await self.fetch_image(url)
-        if image is None:
-            LogBuffer.log().write(f"\n    图片下载失败: {url}")
-            return False
-
         if not await aiofiles.os.path.exists(folder_path):
             await aiofiles.os.makedirs(folder_path)
 
-        if self._should_convert_to_jpg(url, file_path):
-            return await self._save_converted_jpg(image, file_path)
+        # 图片经代理/CDN 传输时偶发内容损坏（解码报 zlib/格式错误），
+        # 仅对解码/转码失败丢弃缓存并重新下载一次；写盘失败重试没有意义，直接返回。
+        for attempt in range(2):
+            image = await self.fetch_image(url, force_refresh=attempt > 0)
+            if image is None:
+                LogBuffer.log().write(f"\n    图片下载失败: {url}")
+                return False
 
-        try:
-            async with aiofiles.open(file_path, "wb") as f:
-                await f.write(image.content)
-            return True
-        except Exception as e:
-            LogBuffer.log().write(f"\n    文件写入失败: {file_path}（{brief(e)}）")
-            return False
+            if self._should_convert_to_jpg(url, file_path):
+                content = self._convert_to_jpg_bytes(image, file_path)
+                if content is None:
+                    if attempt == 0:
+                        LogBuffer.log().write(f"\n    {ICON_WARN} 图片处理失败，重新下载后重试: {url}")
+                        continue
+                    return False
+            else:
+                content = image.content
+
+            try:
+                async with aiofiles.open(file_path, "wb") as f:
+                    await f.write(content)
+                return True
+            except Exception as e:
+                LogBuffer.log().write(f"\n    文件写入失败: {file_path}（{brief(e)}）")
+                return False
+
+        return False
 
     @staticmethod
     async def _read_size(content: bytes) -> tuple[int, int]:
@@ -373,22 +388,23 @@ class MediaResourceContext:
         return file_path.suffix.lower() == ".jpg" and ".webp" in url.lower()
 
     @staticmethod
-    async def _save_converted_jpg(image: FetchedImage, file_path: Path) -> bool:
+    def _convert_to_jpg_bytes(image: FetchedImage, file_path: Path) -> bytes | None:
+        # 先在内存完成解码与 JPEG 编码，再整块写盘：
+        # 1) 显式 load/convert，避免懒加载阶段把解码异常混进写文件流程；
+        # 2) 不会在目标路径留下半截文件，失败时可安全重试。
         try:
             with Image.open(BytesIO(image.content)) as img:
-                converted = None
-                if img.mode == "RGBA":
-                    converted = img.convert("RGB")
-                save_img = converted or img
+                img.load()
+                rgb_img = img.convert("RGB")
                 try:
-                    save_img.save(file_path, quality=95, subsampling=0)
+                    buffer = BytesIO()
+                    rgb_img.save(buffer, format="JPEG", quality=95, subsampling=0)
+                    return buffer.getvalue()
                 finally:
-                    if converted is not None:
-                        converted.close()
-            return True
+                    rgb_img.close()
         except Exception as e:
-            LogBuffer.log().write(f"\n    WebP 转换失败: {file_path}（{brief(e)}）")
-            return False
+            LogBuffer.log().write(f"\n    图片转换失败: {file_path}（{type(e).__name__}: {brief(e)}）")
+            return None
 
     @staticmethod
     def _is_invalid_image_url(request_url: str, true_url: str) -> bool:

@@ -3,6 +3,7 @@ from . import (
     avbase_new,
     avfan,
     avsox,
+    avwikidb,
     cableav,
     caribbeancom,
     cnmdb,
@@ -29,6 +30,7 @@ from .airav_cc import AiravCcCrawler
 from .avbase_new import AvbaseCrawler
 from .avfan import AvfanCrawler
 from .avsox import AvsoxCrawler
+from .avwikidb import AvwikidbCrawler
 from .base import get_crawler, get_registered_crawler_sites, register_crawler
 from .cableav import CableavCrawler
 from .caribbeancom import CaribbeancomCrawler, CaribbeancomprCrawler
@@ -66,6 +68,7 @@ from .mmtv import MmtvCrawler
 from .mywife import MywifeCrawler
 from .official import OfficialCrawler
 from .prestige import PrestigeCrawler
+from .r18dev import R18devCrawler
 from .theporndb import TheporndbCrawler
 from .xcity import XcityCrawler
 
@@ -73,6 +76,7 @@ register_crawler(DmmCrawler)
 register_crawler(JavdbCrawler)
 register_crawler(javdbapi.JavdbApiCrawler)
 register_crawler(AvbaseCrawler)
+register_crawler(AvwikidbCrawler)
 register_crawler(AvfanCrawler)
 register_crawler(missav.MissavCrawler)
 register_crawler(CaribbeancomCrawler)
@@ -99,6 +103,7 @@ register_crawler(MgstageCrawler)
 register_crawler(JavdayCrawler)
 register_crawler(Fc2ppvdbCrawler)
 register_crawler(PrestigeCrawler)
+register_crawler(R18devCrawler)
 register_crawler(Fc2clubCrawler)
 register_crawler(Fc2Crawler)
 register_crawler(Fc2hubCrawler)

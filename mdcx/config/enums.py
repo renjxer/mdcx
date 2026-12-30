@@ -469,6 +469,7 @@ class Switch(Enum):
     HIDE_CLOSE = "hide_close"
     HIDE_MINI = "hide_mini"
     HIDE_NONE = "hide_none"
+    DIR_MONITOR = "dir_monitor"
     # deperated
     IPV4_ONLY = "ipv4_only"
 
@@ -494,6 +495,7 @@ class Switch(Enum):
             "Hide Close",
             "Hide Mini",
             "Hide None",
+            "目录监控",
         ]
 
 
@@ -510,6 +512,7 @@ class SuffixSort(Enum):
 class Website(Enum):
     AVBASE = "avbase"
     AVFAN = "avfan"
+    AVWIKIDB = "avwikidb"
     AIRAV = "airav"
     AIRAV_CC = "airav_cc"
     AVSEX = "avsex"
@@ -551,6 +554,7 @@ class Website(Enum):
     MMTV = "7mmtv"
     MYWIFE = "mywife"
     PRESTIGE = "prestige"
+    R18DEV = "r18dev"
     THEPORNDB = "theporndb"
     XCITY = "xcity"
 
